@@ -1752,8 +1752,8 @@ function App() {
           ) : (
             <div className="banner" role="alert">{current.error}</div>
           ))}
-        {current?.online && !current.server?.archived && !current.snapshot?.gpus?.length && (
-          <div className="banner" role="alert">{noGPUsMessage}</div>
+        {current?.online && !current.server?.archived && gpuReadProblem(current.snapshot) && (
+          <div className="banner" role="alert">{gpuReadProblem(current.snapshot)}</div>
         )}
         {current?.server?.archived && (
           <div className="banner banner-muted" role="status">
@@ -2813,15 +2813,25 @@ function LoginScreen({ error, registrationEnabled, theme, onLogin, onRegister, o
   );
 }
 
-const noGPUsMessage = "This node answers but reports no GPUs. Check that its GPU driver is loaded and that amd-smi or nvidia-smi works.";
+// gpuReadProblem explains why an answering node's GPUs cannot be trusted: it
+// lists none, or none of them carries a live usage reading, which happens when
+// amd-smi or nvidia-smi stops answering while the daemon keeps running.
+function gpuReadProblem(snapshot) {
+  const gpus = snapshot?.gpus || [];
+  if (!gpus.length) return "This node answers but reports no GPUs. Check that its GPU driver is loaded and that amd-smi or nvidia-smi works.";
+  if (!gpus.some((gpu) => numberOrNull(gpu.memory_used_bytes) !== null || numberOrNull(gpu.utilization_percent) !== null)) {
+    return "This node answers but none of its GPUs report live usage. amd-smi or nvidia-smi is not responding there, so the node cannot be used.";
+  }
+  return "";
+}
 
 // nodeStatus picks the tone of a node's sidebar dot and header pill from its
-// fleet entry. A node that answers without listing any GPU cannot be used, so
-// it is not shown as healthy.
+// fleet entry. A node whose GPUs cannot be read is not shown as healthy.
 function nodeStatus(item, archived) {
   if (archived) return { tone: "neutral", title: "Archived: the gateway no longer contacts this node." };
   if (!item?.online) return { tone: "danger", title: item?.error || undefined };
-  if (!item.snapshot?.gpus?.length) return { tone: "danger", title: noGPUsMessage };
+  const gpuProblem = gpuReadProblem(item.snapshot);
+  if (gpuProblem) return { tone: "danger", title: gpuProblem };
   if (item.stale) return { tone: "warning", title: `Couldn't refresh this node; showing data from ${formatDate(clockTimeFormat, item.snapshot_at)}.` };
   if (item.snapshot?.dry_run) return { tone: "warning", title: "Dry run: the daemon monitors GPU processes but does not kill them." };
   return { tone: "success" };
