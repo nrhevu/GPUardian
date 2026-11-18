@@ -192,6 +192,51 @@ func TestProcessesCoalesceConcurrentSamples(t *testing.T) {
 	}
 }
 
+func TestMetricsFailWhenNoLiveSourceAnswers(t *testing.T) {
+	const (
+		metricCall = "amd-smi metric --mem-usage --usage --json"
+		staticCall = "amd-smi static --vram --json"
+		rocmCall   = "rocm-smi --showmeminfo vram --showuse --json"
+	)
+	tests := []struct {
+		name string
+		// healthySamples answer normally before amd-smi and rocm-smi fail.
+		healthySamples int
+	}{
+		{name: "static totals alone", healthySamples: 0},
+		{name: "cached static totals after a healthy sample", healthySamples: 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Unix(1000, 0)
+			sample := 0
+			smi := &recordingSMI{}
+			smi.respond = func(call string) ([]byte, error) {
+				healthy := sample < tc.healthySamples
+				switch {
+				case call == metricCall && healthy:
+					return []byte(`{"gpu_data":[{"gpu":0,"mem_usage":{"used_vram":{"value":2,"unit":"MB"}},"usage":{"gfx_activity":{"value":20,"unit":"%"}}}]}`), nil
+				case call == staticCall:
+					return []byte(`{"gpu_data":[{"gpu":0,"vram":{"size":{"value":64,"unit":"MB"}}}]}`), nil
+				case call == metricCall, call == rocmCall:
+					return nil, errors.New("gpu driver not responding")
+				}
+				return nil, fmt.Errorf("unexpected call %q", call)
+			}
+			provider := cachedProvider(smi, &now)
+			for ; sample < tc.healthySamples; sample++ {
+				if _, err := provider.Metrics(context.Background()); err != nil {
+					t.Fatalf("healthy sample %d: %v", sample, err)
+				}
+			}
+			metrics, err := provider.Metrics(context.Background())
+			if err == nil || !strings.Contains(err.Error(), "gpu driver not responding") {
+				t.Fatalf("metrics = %+v, err = %v; want the amd-smi failure", metrics, err)
+			}
+		})
+	}
+}
+
 func TestMetricsCachesStaticTotalsAndMetricSource(t *testing.T) {
 	const (
 		metricCall = "amd-smi metric --mem-usage --usage --json"
@@ -202,6 +247,8 @@ func TestMetricsCachesStaticTotalsAndMetricSource(t *testing.T) {
 		name string
 		// samples is the number of Metrics calls.
 		samples int
+		// failing marks samples where every live source fails, so Metrics errs.
+		failing map[int]bool
 		respond func(call string, sample int) ([]byte, error)
 		want    map[string]int
 	}{
@@ -238,6 +285,7 @@ func TestMetricsCachesStaticTotalsAndMetricSource(t *testing.T) {
 		{
 			name:    "rocm-smi failure re-probes amd-smi metric",
 			samples: 3,
+			failing: map[int]bool{1: true},
 			respond: func(call string, sample int) ([]byte, error) {
 				switch call {
 				case metricCall:
@@ -264,6 +312,12 @@ func TestMetricsCachesStaticTotalsAndMetricSource(t *testing.T) {
 			provider := cachedProvider(smi, &now)
 			for ; sample < tc.samples; sample++ {
 				metrics, err := provider.Metrics(context.Background())
+				if tc.failing[sample] {
+					if err == nil {
+						t.Fatalf("sample %d metrics = %+v, want an error", sample, metrics)
+					}
+					continue
+				}
 				if err != nil {
 					t.Fatal(err)
 				}

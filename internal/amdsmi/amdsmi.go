@@ -138,6 +138,9 @@ func (p CLIProvider) Metrics(ctx context.Context) ([]model.GPUMetric, error) {
 			metrics, parseErr = ParseMetricJSON(metricOut)
 		}
 	}
+	// Static VRAM totals only complete rows a live source reported; on their
+	// own they say nothing about the GPU's current state.
+	live := len(metrics) > 0
 
 	var staticErr error
 	if metricsNeedTotal(metrics) {
@@ -171,6 +174,7 @@ func (p CLIProvider) Metrics(ctx context.Context) ([]model.GPUMetric, error) {
 				metrics = mergeGPUMetrics(metrics, rocmMetrics)
 				parseErr = nil
 				rocmFilled = true
+				live = live || len(rocmMetrics) > 0
 			} else if parseErr == nil {
 				parseErr = err
 			}
@@ -184,8 +188,8 @@ func (p CLIProvider) Metrics(ctx context.Context) ([]model.GPUMetric, error) {
 			p.cache.setRocmOnly(true)
 		}
 	}
-	p.cache.noteMetricGPUs(metrics)
-	if len(metrics) > 0 {
+	if live {
+		p.cache.noteMetricGPUs(metrics)
 		return metrics, nil
 	}
 	if metricErr != nil {
