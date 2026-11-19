@@ -4565,4 +4565,30 @@ function dateTimeLabel(value) {
   return formatDate(dateTimeLabelFormat, value);
 }
 
+// reloadOnNewBuild reloads a tab left open once the gateway serves a new UI
+// build, so a deploy reaches dashboards nobody reloads. Vite names the entry
+// script after its content hash, so a different src in index.html is a new
+// build. A focused form field postpones the reload to a later check.
+function reloadOnNewBuild() {
+  const entrySrc = (doc) => doc.querySelector('script[type="module"][src]')?.getAttribute("src");
+  const loaded = entrySrc(document);
+  if (!loaded) return;
+  async function check() {
+    if (document.hidden) return;
+    try {
+      const response = await fetch("/", { cache: "no-cache" });
+      if (!response.ok) return;
+      const served = entrySrc(new DOMParser().parseFromString(await response.text(), "text/html"));
+      if (served && served !== loaded && !document.activeElement?.matches("input, textarea, select")) {
+        window.location.reload();
+      }
+    } catch {
+      // The gateway is restarting or unreachable; the next check retries.
+    }
+  }
+  window.setInterval(check, 60_000);
+  document.addEventListener("visibilitychange", check);
+}
+
+reloadOnNewBuild();
 createRoot(document.getElementById("root")).render(<App />);
