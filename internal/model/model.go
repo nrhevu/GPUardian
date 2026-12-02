@@ -6,6 +6,7 @@ const (
 	ModeBare   = "bare"
 	ModeDocker = "docker"
 	ModeK8s    = "k8s"
+	ModePodman = "podman"
 	ModeUser   = "user"
 
 	TokenModeReserved = "reserved"
@@ -42,8 +43,23 @@ type ProcInfo struct {
 	Cmdline     []string
 	CommandPath string
 	Cgroup      string
+	// ContainerID is a Docker or Kubernetes container ID. Podman containers
+	// are reported in Podman instead, so Docker and Kubernetes scopes can
+	// never match a cgroup that a rootless user named.
 	ContainerID string
+	Podman      PodmanScope
 	StderrPath  string
+}
+
+// PodmanScope is the Podman container a process runs in, as read from its
+// cgroup. ID is empty when the process is not in a Podman container. OwnerUID
+// is the UID whose Podman store owns the container: 0 for rootful Podman, the
+// systemd user manager's UID for rootless Podman. Cgroup is the container's
+// cgroup path. The cgroup is only a claim until Podman confirms it.
+type PodmanScope struct {
+	ID       string
+	OwnerUID int
+	Cgroup   string
 }
 
 type Token struct {

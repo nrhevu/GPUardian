@@ -3,6 +3,7 @@ package enforce
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -74,6 +75,24 @@ func (f fakeProc) Info(pid int) (model.ProcInfo, error) {
 type fakeRuntime struct {
 	namespaces map[string]string
 	names      map[string]string
+	// podman maps "<owner uid>/<container id>" to what Podman reports.
+	podman    map[string]runtime.PodmanContainer
+	podmanErr error
+}
+
+func (f fakeRuntime) InspectPodmanContainer(_ context.Context, ownerUID int, nameOrID string) (runtime.PodmanContainer, error) {
+	if f.podmanErr != nil {
+		return runtime.PodmanContainer{}, f.podmanErr
+	}
+	container, ok := f.podman[strconv.Itoa(ownerUID)+"/"+nameOrID]
+	if !ok {
+		return runtime.PodmanContainer{}, runtime.ErrNotFound
+	}
+	return container, nil
+}
+
+func podmanProcess(pid int, cgroup string) model.ProcInfo {
+	return model.ProcInfo{PID: pid, StartTime: uint64(pid), UID: 100000, Cgroup: "0::" + cgroup, Podman: proc.ExtractPodmanScope("0::" + cgroup)}
 }
 
 type notFoundRuntime struct{}
@@ -1001,6 +1020,45 @@ func TestHardReservationAllowsMatchingAuthorizationScopes(t *testing.T) {
 			}),
 			info: model.ProcInfo{PID: 10, UID: 1000, Username: "codex-runner"},
 		},
+		{
+			name: "rootful podman",
+			auth: authorization("auth_podman", "hash_reserved", model.TokenModeReserved, model.ModePodman, func(a *model.Authorization) {
+				a.ContainerID = containerID
+			}),
+			info: podmanProcess(10, "/machine.slice/libpod-"+containerID+".scope/container"),
+			runtime: fakeRuntime{podman: map[string]runtime.PodmanContainer{"0/" + containerID: {
+				ID: containerID, Name: "trainer", CgroupPath: "/machine.slice/libpod-" + containerID + ".scope",
+			}}},
+		},
+		{
+			name: "rootful podman wildcard",
+			auth: authorization("auth_podman_wildcard", "hash_reserved", model.TokenModeReserved, model.ModePodman, func(a *model.Authorization) {
+				a.ContainerPattern = "codex*"
+			}),
+			info: podmanProcess(10, "/machine.slice/libpod-"+containerID+".scope"),
+			runtime: fakeRuntime{podman: map[string]runtime.PodmanContainer{"0/" + containerID: {
+				ID: containerID, Name: "codex-worker", CgroupPath: "/machine.slice/libpod-" + containerID + ".scope",
+			}}},
+		},
+		{
+			name: "rootful podman deferred name",
+			auth: authorization("auth_podman_deferred", "hash_reserved", model.TokenModeReserved, model.ModePodman, func(a *model.Authorization) {
+				a.ContainerPattern = "future-container"
+			}),
+			info: podmanProcess(10, "/machine.slice/libpod-"+containerID+".scope"),
+			runtime: fakeRuntime{podman: map[string]runtime.PodmanContainer{"0/" + containerID: {
+				ID: containerID, Name: "future-container", CgroupPath: "/machine.slice/libpod-" + containerID + ".scope",
+			}}},
+		},
+		{
+			name: "rootless podman",
+			auth: authorization("auth_podman_rootless", "hash_reserved", model.TokenModeReserved, model.ModePodman, func(a *model.Authorization) {
+				a.UID = 1000
+				a.ContainerID = containerID
+			}),
+			info:    podmanProcess(10, rootlessPodmanCgroup(containerID)+"/container"),
+			runtime: fakeRuntime{podmanErr: errors.New("rootless podman must not be asked")},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1029,6 +1087,175 @@ func TestHardReservationAllowsMatchingAuthorizationScopes(t *testing.T) {
 			}
 			if decisions[0].Action != "allow" || len(killer.killed) != 0 {
 				t.Fatalf("unexpected decisions=%+v killed=%v", decisions, killer.killed)
+			}
+		})
+	}
+}
+
+func rootlessPodmanCgroup(id string) string {
+	return "/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-" + id + ".scope"
+}
+
+func TestPodmanAuthorizationMatching(t *testing.T) {
+	id := strings.Repeat("a", 64)
+	otherID := strings.Repeat("b", 64)
+	rootful := "/machine.slice/libpod-" + id + ".scope"
+	confirmed := map[string]runtime.PodmanContainer{"0/" + id: {ID: id, Name: "trainer", CgroupPath: rootful}}
+	rule := func(uid int, containerID, pattern string) func(*model.Authorization) {
+		return func(a *model.Authorization) {
+			a.UID = uid
+			a.ContainerID = containerID
+			a.ContainerPattern = pattern
+		}
+	}
+	tests := []struct {
+		name    string
+		mode    string
+		apply   func(*model.Authorization)
+		cgroup  string
+		podman  map[string]runtime.PodmanContainer
+		matched bool
+	}{
+		{name: "rootless container matches from its cgroup", mode: model.ModePodman, apply: rule(1000, id, ""),
+			cgroup: rootlessPodmanCgroup(id) + "/container", matched: true},
+		{name: "rootless container of another owner", mode: model.ModePodman, apply: rule(1000, id, ""),
+			cgroup: "/user.slice/user-1001.slice/user@1001.service/user.slice/libpod-" + id + ".scope"},
+		{name: "rootless container with another id", mode: model.ModePodman, apply: rule(1000, id, ""),
+			cgroup: rootlessPodmanCgroup(otherID)},
+		{name: "rootless rule cannot be a pattern", mode: model.ModePodman, apply: rule(1000, "", "*"),
+			cgroup: rootlessPodmanCgroup(id), podman: map[string]runtime.PodmanContainer{"1000/" + id: {ID: id, Name: "trainer", CgroupPath: rootlessPodmanCgroup(id)}}},
+		{name: "rootless cgroup with root as owner", mode: model.ModePodman, apply: rule(0, id, ""),
+			cgroup: rootlessPodmanCgroup(id), podman: confirmed},
+		{name: "docker rule for a podman container id", mode: model.ModeDocker, apply: rule(0, id, ""),
+			cgroup: rootful, podman: confirmed},
+		{name: "rootful container confirmed by podman", mode: model.ModePodman, apply: rule(0, id, ""),
+			cgroup: rootful + "/container", podman: confirmed, matched: true},
+		{name: "rootful pattern matches the confirmed name", mode: model.ModePodman, apply: rule(0, "", "train*"),
+			cgroup: rootful, podman: confirmed, matched: true},
+		{name: "rootful pattern does not match the name", mode: model.ModePodman, apply: rule(0, "", "eval-*"),
+			cgroup: rootful, podman: confirmed},
+		{name: "rootful id nominated from a delegated service", mode: model.ModePodman, apply: rule(0, id, ""),
+			cgroup: "/system.slice/delegated.service/libpod-" + id + ".scope", podman: confirmed},
+		{name: "podman reports a cgroup that is not the container's", mode: model.ModePodman, apply: rule(0, id, ""),
+			cgroup: rootful, podman: map[string]runtime.PodmanContainer{"0/" + id: {ID: id, Name: "trainer", CgroupPath: "/"}}},
+		{name: "rootful container unknown to podman", mode: model.ModePodman, apply: rule(0, id, ""),
+			cgroup: rootful},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			authz := Authorizer{Runtime: fakeRuntime{podman: test.podman}}
+			auth := authorization("auth_podman", "hash_reserved", model.TokenModeReserved, test.mode, test.apply)
+			matched, err := authz.authorizationScopeMatchesForEviction(context.Background(), auth, podmanProcess(10, test.cgroup))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if matched != test.matched {
+				t.Fatalf("matched = %v, want %v", matched, test.matched)
+			}
+		})
+	}
+}
+
+func TestRootfulPodmanResolverFailureDefersKill(t *testing.T) {
+	id := strings.Repeat("a", 64)
+	killer := &fakeKiller{}
+	authz := Authorizer{
+		Proc:    fakeProc{infos: map[int]model.ProcInfo{10: podmanProcess(10, "/machine.slice/libpod-"+id+".scope")}},
+		Runtime: fakeRuntime{podmanErr: errors.New("podman: database is locked")},
+		Killer:  killer,
+		Now:     fixedNow,
+	}
+	state := model.State{
+		Tokens:       []model.Token{token("hash_reserved", model.TokenModeReserved)},
+		Reservations: []model.Reservation{reservation("hash_reserved", 0)},
+		Authorizations: []model.Authorization{authorization("auth_podman", "hash_reserved", model.TokenModeReserved, model.ModePodman, func(a *model.Authorization) {
+			a.ContainerID = id
+		})},
+	}
+	if _, err := authz.Enforce(context.Background(), state, []model.GPUProcess{gpuProcess(0, 10)}); err == nil {
+		t.Fatal("podman resolver failure was not reported")
+	}
+	if len(killer.killed) != 0 {
+		t.Fatalf("podman resolver failure killed %v", killer.killed)
+	}
+}
+
+// stallingPodman answers every inspection only when the caller gives up, like
+// a rootless store whose owner holds its lock or stops its processes.
+type stallingPodman struct {
+	fakeRuntime
+	calls *int
+}
+
+func (r stallingPodman) InspectPodmanContainer(ctx context.Context, _ int, _ string) (runtime.PodmanContainer, error) {
+	*r.calls++
+	<-ctx.Done()
+	return runtime.PodmanContainer{}, ctx.Err()
+}
+
+func TestRootlessPodmanStoreCannotStallEnforcement(t *testing.T) {
+	id := strings.Repeat("a", 64)
+	malloryToken := token("hash_mallory", model.TokenModeReserved)
+	malloryToken.ID, malloryToken.Name = "tok_mallory", "mallory"
+	malloryReservation := reservation("hash_mallory", 1)
+	malloryReservation.ID, malloryReservation.Holder = "res_mallory", "mallory"
+	rootlessRule := func(id, pattern string) func(*model.Authorization) {
+		return func(a *model.Authorization) {
+			a.UID = 1000
+			a.ContainerID = id
+			a.ContainerPattern = pattern
+		}
+	}
+	calls := 0
+	killer := &fakeKiller{}
+	authz := Authorizer{
+		Proc: fakeProc{infos: map[int]model.ProcInfo{
+			10: {PID: 10, StartTime: 10, UID: 2000, Cgroup: "0::/user.slice/user-2000.slice/session-1.scope"},
+			20: podmanProcess(20, rootlessPodmanCgroup(id)),
+		}},
+		Runtime: stallingPodman{calls: &calls},
+		Killer:  killer,
+		Now:     fixedNow,
+	}
+	state := model.State{
+		Tokens:       []model.Token{token("hash_bob", model.TokenModeReserved), malloryToken},
+		Reservations: []model.Reservation{reservation("hash_bob", 0), malloryReservation},
+		Authorizations: []model.Authorization{
+			authorization("auth_exact", "hash_mallory", model.TokenModeReserved, model.ModePodman, rootlessRule(id, "")),
+			authorization("auth_any", "hash_mallory", model.TokenModeReserved, model.ModePodman, rootlessRule("", "*")),
+		},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	decisions, err := authz.Enforce(ctx, state, []model.GPUProcess{gpuProcess(0, 10), gpuProcess(1, 20)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 0 || len(killer.killed) != 1 || killer.killed[0] != 10 {
+		t.Fatalf("rootless inspections = %d, killed = %v, decisions = %+v; want the intruder killed without asking podman", calls, killer.killed, decisions)
+	}
+}
+
+func TestPodmanSoftClaimFollowsContainerCgroup(t *testing.T) {
+	id := strings.Repeat("a", 64)
+	info := podmanProcess(10, rootlessPodmanCgroup(id)+"/container")
+	var claim model.SoftClaim
+	setSoftClaimRuntimeIdentity(&claim, model.Authorization{Mode: model.ModePodman}, info)
+	if claim.RuntimeCgroup != rootlessPodmanCgroup(id) || claim.RuntimeContainerID != "" || claim.RuntimePID != 0 {
+		t.Fatalf("podman claim identity = %+v", claim)
+	}
+	for _, test := range []struct {
+		name string
+		info model.ProcInfo
+		want bool
+	}{
+		{"another process in the container", podmanProcess(11, rootlessPodmanCgroup(id)), true},
+		{"process in another container", podmanProcess(12, rootlessPodmanCgroup(strings.Repeat("b", 64))), false},
+		{"docker container with the same id", model.ProcInfo{PID: 13, ContainerID: id, Cgroup: "0::/system.slice/docker-" + id + ".scope"}, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := SoftClaimRuntimeMatches(claim, test.info); got != test.want {
+				t.Fatalf("SoftClaimRuntimeMatches = %v, want %v", got, test.want)
 			}
 		})
 	}

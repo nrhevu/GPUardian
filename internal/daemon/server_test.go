@@ -8,8 +8,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/user"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -1331,6 +1333,176 @@ func TestDockerAllowRejectsTransientResolutionFailure(t *testing.T) {
 	args, _ := json.Marshal(protocol.DockerAllowArgs{Container: "future-container"})
 	if _, err := server.dispatch(context.Background(), peer{UID: 1000, GID: 1000}, protocol.Request{ID: "1", Method: "allow_docker", Token: secret, Args: args}); err == nil {
 		t.Fatal("transient Docker resolution failure created an authorization")
+	}
+}
+
+// daemonPodmanRuntime answers Podman inspections from containers, keyed by
+// "<owner uid>/<name or id>", and records which owners were inspected.
+type daemonPodmanRuntime struct {
+	daemonFakeRuntime
+	containers map[string]runtimepkg.PodmanContainer
+	err        error
+	owners     *[]int
+}
+
+func (r daemonPodmanRuntime) InspectPodmanContainer(_ context.Context, ownerUID int, nameOrID string) (runtimepkg.PodmanContainer, error) {
+	*r.owners = append(*r.owners, ownerUID)
+	if r.err != nil {
+		return runtimepkg.PodmanContainer{}, r.err
+	}
+	container, ok := r.containers[strconv.Itoa(ownerUID)+"/"+nameOrID]
+	if !ok {
+		return runtimepkg.PodmanContainer{}, runtimepkg.ErrNotFound
+	}
+	return container, nil
+}
+
+func TestPodmanAllowResolvesOwnerAndContainer(t *testing.T) {
+	nobody, err := user.Lookup("nobody")
+	if err != nil {
+		t.Skip("no nobody user on this host")
+	}
+	nobodyUID, _ := strconv.Atoi(nobody.Uid)
+	id := strings.Repeat("a", 64)
+	containers := map[string]runtimepkg.PodmanContainer{
+		"0/trainer":             {ID: id, Name: "trainer"},
+		nobody.Uid + "/trainer": {ID: strings.Repeat("b", 64), Name: "trainer"},
+	}
+	root := peer{UID: 0, GID: 0}
+	rootless := peer{UID: nobodyUID, GID: nobodyUID}
+	tests := []struct {
+		name        string
+		peer        peer
+		args        protocol.PodmanAllowArgs
+		err         error
+		wantErr     string
+		wantOwner   string
+		wantID      string
+		wantPattern string
+		wantInspect []int
+	}{
+		{name: "root without owner is rootful", peer: root, args: protocol.PodmanAllowArgs{Container: "trainer"},
+			wantOwner: "root", wantID: id, wantInspect: []int{0}},
+		{name: "root names a rootless owner", peer: root, args: protocol.PodmanAllowArgs{Container: "trainer", Owner: "nobody"},
+			wantOwner: "nobody", wantID: strings.Repeat("b", 64), wantInspect: []int{nobodyUID}},
+		{name: "user without owner is their rootless store", peer: rootless, args: protocol.PodmanAllowArgs{Container: "trainer"},
+			wantOwner: "nobody", wantID: strings.Repeat("b", 64), wantInspect: []int{nobodyUID}},
+		{name: "user may not name another owner", peer: rootless, args: protocol.PodmanAllowArgs{Container: "trainer", Owner: "root"},
+			wantErr: "only root may authorize"},
+		{name: "unknown rootful name authorizes the next container", peer: root, args: protocol.PodmanAllowArgs{Container: "future-trainer"},
+			wantOwner: "root", wantPattern: "future-trainer", wantInspect: []int{0}},
+		{name: "rootful wildcard is stored without inspecting", peer: root, args: protocol.PodmanAllowArgs{Container: "trainer-*"},
+			wantOwner: "root", wantPattern: "trainer-*"},
+		{name: "rootless rule needs an existing container", peer: rootless, args: protocol.PodmanAllowArgs{Container: "future-trainer"},
+			wantErr: "run `podman create`", wantInspect: []int{nobodyUID}},
+		{name: "rootless rule cannot be a wildcard", peer: root, args: protocol.PodmanAllowArgs{Container: "trainer-*", Owner: "nobody"},
+			wantErr: "wildcards need rootful podman"},
+		{name: "podman failure creates nothing", peer: root, args: protocol.PodmanAllowArgs{Container: "trainer"},
+			err: errors.New("podman: database is locked"), wantErr: "database is locked", wantInspect: []int{0}},
+		{name: "container that would be a podman flag", peer: root, args: protocol.PodmanAllowArgs{Container: "--latest"},
+			wantErr: "podman container name"},
+		{name: "wildcard owner", peer: root, args: protocol.PodmanAllowArgs{Container: "trainer", Owner: "no*"},
+			wantErr: "one linux user"},
+		{name: "unknown owner", peer: root, args: protocol.PodmanAllowArgs{Container: "trainer", Owner: "gpuardian-no-such-user"},
+			wantErr: "lookup podman owner"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := testServer(t)
+			var owners []int
+			server.Runtime = daemonPodmanRuntime{containers: containers, err: test.err, owners: &owners}
+			key, err := server.Store.ReadOrCreateRootKey()
+			if err != nil {
+				t.Fatal(err)
+			}
+			secret, _, err := server.Store.RegisterSoftToken(key, "alice", time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			args, _ := json.Marshal(test.args)
+			result, err := server.dispatch(context.Background(), test.peer, protocol.Request{ID: "1", Method: "allow_podman", Token: secret, Args: args})
+			if !slices.Equal(owners, test.wantInspect) {
+				t.Fatalf("inspected owners = %v, want %v", owners, test.wantInspect)
+			}
+			status, statusErr := server.Store.Status(time.Now())
+			if statusErr != nil {
+				t.Fatal(statusErr)
+			}
+			if test.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), test.wantErr) || len(status.Authorizations) != 0 {
+					t.Fatalf("err = %v, authorizations = %+v; want error containing %q and none stored", err, status.Authorizations, test.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			allow := result.(model.AllowResult)
+			if allow.Mode != model.ModePodman || allow.Username != test.wantOwner || allow.ContainerID != test.wantID || allow.ContainerPattern != test.wantPattern {
+				t.Fatalf("allow result = %+v", allow)
+			}
+			owner, _ := user.Lookup(test.wantOwner)
+			if len(status.Authorizations) != 1 || strconv.Itoa(status.Authorizations[0].UID) != owner.Uid ||
+				status.Authorizations[0].Username != test.wantOwner {
+				t.Fatalf("stored authorizations = %+v, want owner %s", status.Authorizations, test.wantOwner)
+			}
+		})
+	}
+}
+
+func TestPodmanLookupAdmitsOneLookupPerOwner(t *testing.T) {
+	server := testServer(t)
+	releaseAlice, err := server.acquirePodmanLookup(1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.acquirePodmanLookup(1000); err == nil {
+		t.Fatal("second concurrent lookup for the same owner was admitted")
+	}
+	releaseBob, err := server.acquirePodmanLookup(1001)
+	if err != nil {
+		t.Fatalf("a busy owner blocked another owner's lookup: %v", err)
+	}
+	releaseBob()
+	releaseAlice()
+	release, err := server.acquirePodmanLookup(1000)
+	if err != nil {
+		t.Fatalf("released owner was not admitted again: %v", err)
+	}
+	release()
+}
+
+func TestNodeHTTPAllowCreatesPodmanAuthorization(t *testing.T) {
+	server := testServer(t)
+	var owners []int
+	server.Runtime = daemonPodmanRuntime{
+		containers: map[string]runtimepkg.PodmanContainer{"0/trainer": {ID: strings.Repeat("a", 64), Name: "trainer"}},
+		owners:     &owners,
+	}
+	key, err := server.Store.ReadOrCreateRootKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, token, err := server.Store.RegisterSoftToken(key, "alice", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := json.Marshal(protocol.AllowArgs{ID: token.ID, Mode: model.ModePodman, Container: "trainer", Owner: "root"})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/allow", strings.NewReader(string(body)))
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	server.nodeHTTPHandler().ServeHTTP(response, req)
+	if response.Code != http.StatusCreated {
+		t.Fatalf("podman allow status = %d, body=%s", response.Code, response.Body.String())
+	}
+	status, err := server.Store.KeyStatus(key, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(status.Authorizations) != 1 || status.Authorizations[0].Mode != model.ModePodman ||
+		status.Authorizations[0].Username != "root" || status.Authorizations[0].ContainerID != strings.Repeat("a", 64) {
+		t.Fatalf("podman authorizations = %+v", status.Authorizations)
 	}
 }
 

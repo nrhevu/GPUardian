@@ -79,6 +79,9 @@ func (r FSReader) Info(pid int) (model.ProcInfo, error) {
 		StderrPath:  stderrPath,
 	}
 	info.ContainerID = ExtractContainerID(info.Cgroup)
+	if info.ContainerID == "" {
+		info.Podman = ExtractPodmanScope(info.Cgroup)
+	}
 	return info, nil
 }
 
@@ -206,7 +209,45 @@ var (
 	// Descendants are delegated to the workload and cannot be trusted as
 	// container identity, even if their names resemble runtime scopes.
 	k8sPodChildPattern = regexp.MustCompile(`(?i)/(?:[^/]*-)?pod[^/]*/(?:(?:docker-|cri-containerd-|crio-)?([0-9a-f]{64})(?:\.scope)?)(?:/|$)`)
+	// Podman names a container cgroup libpod-<id>.scope under the systemd
+	// cgroup manager and libpod-<id> under cgroupfs. Only the outermost one
+	// identifies the container: the subtree below it belongs to the workload.
+	podmanCgroupPattern = regexp.MustCompile(`(?i)^(.*?/libpod-([0-9a-f]{64})(?:\.scope)?)(?:/|$)`)
+	// Rootless Podman can only create cgroups beneath the systemd user
+	// manager that systemd delegates to the container's owner.
+	rootlessOwnerPattern = regexp.MustCompile(`/user@([0-9]+)\.service(?:/|$)`)
 )
+
+// ExtractPodmanScope reads the Podman container a process runs in from its
+// /proc/<pid>/cgroup contents. Any user who owns a delegated cgroup subtree can
+// name a cgroup libpod-<id>, so callers must confirm the scope with Podman
+// before trusting it.
+func ExtractPodmanScope(cgroup string) model.PodmanScope {
+	for _, line := range strings.Split(cgroup, "\n") {
+		_, path, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		_, path, ok = strings.Cut(path, ":")
+		if !ok {
+			continue
+		}
+		match := podmanCgroupPattern.FindStringSubmatch(strings.TrimSpace(path))
+		if match == nil {
+			continue
+		}
+		scope := model.PodmanScope{ID: strings.ToLower(match[2]), Cgroup: match[1]}
+		if owner := rootlessOwnerPattern.FindStringSubmatch(scope.Cgroup); owner != nil {
+			uid, err := strconv.Atoi(owner[1])
+			if err != nil {
+				continue
+			}
+			scope.OwnerUID = uid
+		}
+		return scope
+	}
+	return model.PodmanScope{}
+}
 
 func ExtractContainerID(cgroup string) string {
 	for _, line := range strings.Split(cgroup, "\n") {

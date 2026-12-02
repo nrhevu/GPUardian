@@ -135,28 +135,46 @@ class CLITests(unittest.TestCase):
         self.assertEqual(call[2]["purpose"], "training")
 
     def test_allow_dispatches_selected_scope(self):
-        status, output, error = self.run_cli(
-            [
-                "--url",
-                "https://gateway.example",
-                "allow",
-                "k8s",
-                "--node",
-                "srv_alpha",
-                "--namespace",
-                "training",
-                "--run-name",
-                "nightly",
-            ]
+        cases = (
+            ("k8s", ["--namespace", "training"], {"namespace": "training", "owner": None}),
+            (
+                "podman",
+                ["--container", "trainer", "--owner", "alice"],
+                {"container": "trainer", "owner": "alice", "namespace": None},
+            ),
         )
+        for mode, scope_args, want in cases:
+            with self.subTest(mode=mode):
+                FakeClient.instances.clear()
+                status, output, error = self.run_cli(
+                    ["--url", "https://gateway.example", "allow", mode, "--node", "srv_alpha"]
+                    + scope_args
+                    + ["--run-name", "nightly"]
+                )
 
-        self.assertEqual(status, 0)
-        self.assertEqual(error, "")
-        self.assertEqual(json.loads(output)["mode"], "k8s")
-        call = FakeClient.instances[0].calls[-1]
-        self.assertEqual(call[0:2], ("allow", "srv_alpha"))
-        self.assertEqual(call[2]["namespace"], "training")
-        self.assertEqual(call[2]["run_name"], "nightly")
+                self.assertEqual(status, 0)
+                self.assertEqual(error, "")
+                self.assertEqual(json.loads(output)["mode"], mode)
+                call = FakeClient.instances[0].calls[-1]
+                self.assertEqual(call[0:2], ("allow", "srv_alpha"))
+                self.assertEqual(call[2]["run_name"], "nightly")
+                for key, value in want.items():
+                    self.assertEqual(call[2][key], value)
+
+    def test_allow_podman_requires_owner(self):
+        with self.assertRaises(SystemExit):
+            self.run_cli(
+                [
+                    "--url",
+                    "https://gateway.example",
+                    "allow",
+                    "podman",
+                    "--node",
+                    "srv_alpha",
+                    "--container",
+                    "trainer",
+                ]
+            )
 
     def test_generated_node_id_skips_server_list(self):
         status, output, error = self.run_cli(

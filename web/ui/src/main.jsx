@@ -1333,7 +1333,7 @@ function App() {
       mode: result.mode || values.mode,
       container_pattern: result.container_pattern || values.container,
       namespace: result.namespace || values.namespace,
-      username: result.username || values.user,
+      username: result.username || values.user || values.owner,
     };
   }
 
@@ -3375,18 +3375,21 @@ function AllowKeyModal({ token, rules, onClose, onSubmit, onRemove }) {
         <div className="modal-actions">
           <button type="button" className="small-button" onClick={onClose} disabled={pending}>Done</button>
         </div>
-        {addOpen && <AddRuleModal onClose={() => setAddOpen(false)} onSubmit={addRule} />}
+        {addOpen && (
+          <AddRuleModal defaultOwner={token.name || ""} onClose={() => setAddOpen(false)} onSubmit={addRule} />
+        )}
       </div>
     </Modal>
   );
 }
 
-function AddRuleModal({ onClose, onSubmit }) {
-  const [form, setForm] = useState({ mode: "docker", value: "" });
+function AddRuleModal({ defaultOwner, onClose, onSubmit }) {
+  const [form, setForm] = useState({ mode: "docker", value: "", owner: defaultOwner });
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
   const modeFields = {
     docker: { by: "Container name", placeholder: "trainer or trainer-*", key: "container" },
+    podman: { by: "Container name", placeholder: "existing container; trainer-* only for root", key: "container" },
     k8s: { by: "Namespace", placeholder: "training or training-*", key: "namespace" },
     user: { by: "User", placeholder: "alice or team-*", key: "user" },
   };
@@ -3402,10 +3405,15 @@ function AddRuleModal({ onClose, onSubmit }) {
       setError("Value is required");
       return;
     }
+    const owner = form.owner.trim();
+    if (form.mode === "podman" && !owner) {
+      setError("Owner is required");
+      return;
+    }
     setPending(true);
     setError("");
     try {
-      await onSubmit({ mode: form.mode, [field.key]: value });
+      await onSubmit({ mode: form.mode, [field.key]: value, ...(form.mode === "podman" ? { owner } : {}) });
     } catch (err) {
       setError(err.message);
       setPending(false);
@@ -3422,10 +3430,11 @@ function AddRuleModal({ onClose, onSubmit }) {
               value={form.mode}
               onChange={(event) => {
                 setError("");
-                setForm({ mode: event.target.value, value: "" });
+                setForm({ ...form, mode: event.target.value, value: "" });
               }}
             >
               <option value="docker">Docker</option>
+              <option value="podman">Podman</option>
               <option value="k8s">Kubernetes</option>
               <option value="user">Linux</option>
             </select>
@@ -3444,6 +3453,16 @@ function AddRuleModal({ onClose, onSubmit }) {
             />
           </label>
         </div>
+        {form.mode === "podman" && (
+          <label>
+            Owner
+            <input
+              value={form.owner}
+              onChange={(event) => setForm({ ...form, owner: event.target.value })}
+              placeholder="Linux user, or root for rootful Podman"
+            />
+          </label>
+        )}
         {error && <div className="form-warning">{error}</div>}
         <div className="modal-actions">
           <button type="button" className="small-button" onClick={onClose} disabled={pending}>Cancel</button>
@@ -3457,6 +3476,7 @@ function AddRuleModal({ onClose, onSubmit }) {
 function authorizationRuleScope(mode) {
   return {
     docker: "Docker",
+    podman: "Podman",
     k8s: "Kubernetes",
     user: "Linux",
     bare: "Process",
@@ -3466,6 +3486,7 @@ function authorizationRuleScope(mode) {
 function authorizationRuleBy(mode) {
   return {
     docker: "Container name",
+    podman: "Container name",
     k8s: "Namespace",
     user: "User",
     bare: "Command",
@@ -3481,6 +3502,9 @@ function mergeRules(current, incoming) {
 function authorizationRuleValue(rule) {
   if (rule.mode === "docker") {
     return rule.container_pattern || rule.container_id || "Docker container";
+  }
+  if (rule.mode === "podman") {
+    return `${rule.container_pattern || rule.container_id || "Podman container"} (${rule.username || "root"})`;
   }
   if (rule.mode === "k8s") {
     return rule.namespace || "Kubernetes namespace";

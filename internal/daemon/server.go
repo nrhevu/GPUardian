@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -77,6 +78,8 @@ type Server struct {
 	runJobs              map[string]telemetry.JobEvent
 	dockerResolveOnce    sync.Once
 	dockerResolveSlots   chan struct{}
+	podmanLookupMu       sync.Mutex
+	podmanLookups        map[int]bool
 	nodeHTTPOnce         sync.Once
 	nodeHTTPSlots        chan struct{}
 	// allowUnsafeCgroupFallback exists only so tests can run without a cgroup v2
@@ -513,6 +516,16 @@ func (s *Server) dispatch(ctx context.Context, p peer, req protocol.Request) (an
 			return nil, err
 		}
 		return s.createDockerAuthorization(ctx, req.Token, token, tokenHash, p, args)
+	case "allow_podman":
+		token, tokenHash, err := s.validateToken(req.Token, now)
+		if err != nil {
+			return nil, err
+		}
+		var args protocol.PodmanAllowArgs
+		if err := json.Unmarshal(req.Args, &args); err != nil {
+			return nil, err
+		}
+		return s.createPodmanAuthorization(ctx, req.Token, token, tokenHash, p, args)
 	case "allow_k8s":
 		token, tokenHash, err := s.validateToken(req.Token, now)
 		if err != nil {
@@ -724,6 +737,153 @@ func (s *Server) createDockerAuthorization(ctx context.Context, tokenSecret stri
 		return model.AllowResult{}, err
 	}
 	return model.AllowResult{AuthorizationID: authorization.ID, Mode: authorization.Mode, ContainerID: containerID, ContainerPattern: containerPattern, ExpiresAt: timePtrIfSet(authorization.ExpiresAt)}, nil
+}
+
+// podmanContainerArg admits Podman container names (which start with an
+// alphanumeric character), container IDs and ID prefixes, and name patterns.
+// It never admits a leading "-", so the value cannot become a Podman flag.
+var podmanContainerArg = regexp.MustCompile(`^[A-Za-z0-9*][A-Za-z0-9_.*-]*$`)
+
+func (s *Server) createPodmanAuthorization(ctx context.Context, tokenSecret string, token model.Token, tokenHash string, p peer, args protocol.PodmanAllowArgs) (model.AllowResult, error) {
+	if err := s.ensureTokenCanAuthorize(tokenHash, token, time.Now()); err != nil {
+		return model.AllowResult{}, err
+	}
+	container := strings.TrimSpace(args.Container)
+	if container == "" {
+		return model.AllowResult{}, errors.New("container is required")
+	}
+	if err := validateRequestValue("container", container); err != nil {
+		return model.AllowResult{}, err
+	}
+	if !podmanContainerArg.MatchString(container) {
+		return model.AllowResult{}, errors.New("container must be a podman container name, id, or name pattern")
+	}
+	runName := strings.TrimSpace(args.RunName)
+	if err := validateRequestValue("run name", runName); err != nil {
+		return model.AllowResult{}, err
+	}
+	owner, err := resolvePodmanOwner(strings.TrimSpace(args.Owner), p)
+	if err != nil {
+		return model.AllowResult{}, err
+	}
+	inspector, ok := s.Runtime.(runtime.PodmanInspector)
+	if !ok {
+		return model.AllowResult{}, errors.New("podman resolver is unavailable")
+	}
+	rootless := owner.uid != 0
+	if rootless && hasWildcard(container) {
+		return model.AllowResult{}, errors.New("rootless podman rules name one existing container; wildcards need rootful podman")
+	}
+	var containerID string
+	var containerPattern string
+	if hasWildcard(container) {
+		containerPattern = container
+	} else {
+		release, err := s.acquirePodmanLookup(owner.uid)
+		if err != nil {
+			return model.AllowResult{}, err
+		}
+		defer release()
+		resolved, err := inspector.InspectPodmanContainer(ctx, owner.uid, container)
+		switch {
+		case errors.Is(err, runtime.ErrNotFound) && rootless:
+			return model.AllowResult{}, fmt.Errorf("podman container %q not found for %s; run `podman create`, allow it, then `podman start`", container, owner.name)
+		case errors.Is(err, runtime.ErrNotFound):
+			// Like Docker, an unknown rootful name authorizes the container
+			// that `podman run --name` creates next.
+			containerPattern = container
+		case err != nil:
+			return model.AllowResult{}, fmt.Errorf("resolve podman container: %w", err)
+		default:
+			containerID = resolved.ID
+		}
+	}
+	now := time.Now()
+	authorization := model.Authorization{
+		ID:               store.NewAuthorizationID(),
+		Mode:             model.ModePodman,
+		TokenHash:        tokenHash,
+		TokenMode:        store.NormalizeTokenMode(token.Mode),
+		TokenVersion:     token.Version,
+		Holder:           token.Name,
+		RunName:          runName,
+		UID:              owner.uid,
+		GID:              owner.gid,
+		Username:         owner.name,
+		ContainerID:      containerID,
+		ContainerPattern: containerPattern,
+		CreatedAt:        now.UTC(),
+		ExpiresAt:        token.ExpiresAt,
+		Active:           true,
+	}
+	if err := s.persistAuthorization(tokenSecret, token, &authorization); err != nil {
+		return model.AllowResult{}, err
+	}
+	return model.AllowResult{
+		AuthorizationID: authorization.ID, Mode: authorization.Mode, ContainerID: containerID,
+		ContainerPattern: containerPattern, Username: owner.name, ExpiresAt: timePtrIfSet(authorization.ExpiresAt),
+	}, nil
+}
+
+// acquirePodmanLookup admits one container lookup per Podman owner at a time.
+// A rootless owner decides how long its own Podman takes to answer, so its
+// lookups must never hold capacity that other users' allows need.
+func (s *Server) acquirePodmanLookup(uid int) (func(), error) {
+	s.podmanLookupMu.Lock()
+	defer s.podmanLookupMu.Unlock()
+	if s.podmanLookups[uid] {
+		return nil, errors.New("a podman lookup for this owner is already running; retry shortly")
+	}
+	if s.podmanLookups == nil {
+		s.podmanLookups = make(map[int]bool)
+	}
+	s.podmanLookups[uid] = true
+	return func() {
+		s.podmanLookupMu.Lock()
+		defer s.podmanLookupMu.Unlock()
+		delete(s.podmanLookups, uid)
+	}, nil
+}
+
+type podmanOwner struct {
+	name string
+	uid  int
+	gid  int
+}
+
+// resolvePodmanOwner picks the Linux user whose Podman store holds the
+// container. An empty name means the caller's own store: rootful Podman for
+// root, the rootless store for anyone else. Only root may name another user,
+// because the daemon runs Podman as that user to inspect the store.
+func resolvePodmanOwner(name string, p peer) (podmanOwner, error) {
+	if err := validateRequestValue("owner", name); err != nil {
+		return podmanOwner{}, err
+	}
+	if hasWildcard(name) {
+		return podmanOwner{}, errors.New("podman owner must be one linux user")
+	}
+	var identity *user.User
+	var err error
+	if name == "" {
+		identity, err = user.LookupId(strconv.Itoa(p.UID))
+	} else {
+		identity, err = user.Lookup(name)
+	}
+	if err != nil {
+		return podmanOwner{}, fmt.Errorf("lookup podman owner: %w", err)
+	}
+	uid, err := strconv.Atoi(identity.Uid)
+	if err != nil {
+		return podmanOwner{}, fmt.Errorf("parse podman owner uid: %w", err)
+	}
+	gid, err := strconv.Atoi(identity.Gid)
+	if err != nil {
+		return podmanOwner{}, fmt.Errorf("parse podman owner gid: %w", err)
+	}
+	if p.UID != 0 && uid != p.UID {
+		return podmanOwner{}, errors.New("only root may authorize another user's podman containers")
+	}
+	return podmanOwner{name: identity.Username, uid: uid, gid: gid}, nil
 }
 
 func (s *Server) acquireDockerResolve(ctx context.Context) (func(), error) {

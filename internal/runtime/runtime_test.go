@@ -4,9 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"os/exec"
+	"os/user"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -24,11 +29,136 @@ func TestCommandReportsNotFoundRequiresBoundedDefinitiveStderr(t *testing.T) {
 	if commandReportsNotFound(&commandError{name: "docker", err: errors.New("exit 1"), stderr: `context "prod" not found`}) {
 		t.Fatal("missing Docker context was classified as a missing container")
 	}
+	if !commandReportsNotFound(&commandError{name: "podman", err: errors.New("exit 125"), stderr: "Error: no container with name or ID \"trainer\" found: no such container"}) {
+		t.Fatal("definitive podman not-found error was not classified")
+	}
+	if commandReportsNotFound(&commandError{name: "podman", err: errors.New("exit 125"), stderr: "Error: database is locked"}) {
+		t.Fatal("podman infrastructure error was classified as not found")
+	}
 	if !commandReportsNotFound(&commandError{name: "crictl", err: errors.New("exit 1"), stderr: "rpc error: code = NotFound desc = container missing"}) {
 		t.Fatal("definitive CRI NotFound status was not classified")
 	}
 	if commandReportsNotFound(&commandError{name: "crictl", err: errors.New("exit 1"), stderr: "config file not found"}) {
 		t.Fatal("missing CRI configuration was classified as a missing container")
+	}
+}
+
+func TestParsePodmanInspect(t *testing.T) {
+	id := strings.Repeat("a", 64)
+	tests := []struct {
+		name    string
+		out     string
+		want    PodmanContainer
+		wantErr bool
+	}{
+		{name: "container", out: `[{"Id":"` + strings.ToUpper(id) + `","Name":"trainer","State":{"CgroupPath":"/machine.slice/libpod-` + id + `.scope"}}]`,
+			want: PodmanContainer{ID: id, Name: "trainer", CgroupPath: "/machine.slice/libpod-" + id + ".scope"}},
+		{name: "stopped container has no cgroup", out: `[{"Id":"` + id + `","Name":"trainer","State":{}}]`,
+			want: PodmanContainer{ID: id, Name: "trainer"}},
+		{name: "no container", out: `[]`, wantErr: true},
+		{name: "two containers", out: `[{"Id":"` + id + `","Name":"a"},{"Id":"` + id + `","Name":"b"}]`, wantErr: true},
+		{name: "short id", out: `[{"Id":"abc","Name":"trainer"}]`, wantErr: true},
+		{name: "empty name", out: `[{"Id":"` + id + `","Name":""}]`, wantErr: true},
+		{name: "not json", out: `Error: something`, wantErr: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := parsePodmanInspect([]byte(test.out))
+			if (err != nil) != test.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, test.wantErr)
+			}
+			if got != test.want {
+				t.Fatalf("container = %+v, want %+v", got, test.want)
+			}
+		})
+	}
+}
+
+func TestCLIResolverInspectsPodmanContainerWithoutFlagInjection(t *testing.T) {
+	id := strings.Repeat("a", 64)
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "args")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + argsFile + "\n" +
+		"printf '%s' '[{\"Id\":\"" + id + "\",\"Name\":\"trainer\",\"State\":{\"CgroupPath\":\"/machine.slice/libpod-" + id + ".scope\"}}]'\n"
+	if err := os.WriteFile(filepath.Join(dir, "podman"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	container, err := (CLIResolver{}).InspectPodmanContainer(context.Background(), os.Geteuid(), "trainer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if container.ID != id || container.Name != "trainer" {
+		t.Fatalf("container = %+v", container)
+	}
+	args, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(args); got != "container\ninspect\n--\ntrainer\n" {
+		t.Fatalf("podman args = %q", got)
+	}
+}
+
+func TestRunAsUserUsesRootlessIdentity(t *testing.T) {
+	identity, err := user.Lookup("nobody")
+	if err != nil {
+		t.Skip("no nobody user on this host")
+	}
+	uid, _ := strconv.Atoi(identity.Uid)
+	gid, _ := strconv.Atoi(identity.Gid)
+	root := t.TempDir()
+	original := userRuntimeRoot
+	userRuntimeRoot = root
+	t.Cleanup(func() { userRuntimeRoot = original })
+
+	if err := runAsUser(exec.Command("podman"), uid); err == nil || !strings.Contains(err.Error(), "no systemd user session") {
+		t.Fatalf("owner without a runtime directory: err = %v", err)
+	}
+	runtimeDir := filepath.Join(root, identity.Uid)
+	if err := os.Mkdir(runtimeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("podman")
+	cmd.Env = []string{"KEY=leaked"}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := runAsUser(cmd, uid); err != nil {
+		t.Fatal(err)
+	}
+	credential := cmd.SysProcAttr.Credential
+	if !cmd.SysProcAttr.Setpgid || int(credential.Uid) != uid || int(credential.Gid) != gid ||
+		len(credential.Groups) != 1 || int(credential.Groups[0]) != gid {
+		t.Fatalf("process attributes = %+v, credential = %+v; want uid %d gid %d in its own group", cmd.SysProcAttr, credential, uid, gid)
+	}
+	want := []string{
+		"HOME=" + identity.HomeDir,
+		"USER=nobody",
+		"LOGNAME=nobody",
+		"XDG_RUNTIME_DIR=" + runtimeDir,
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=" + runtimeDir + "/bus",
+		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+	}
+	if strings.Join(cmd.Env, "\n") != strings.Join(want, "\n") || cmd.Dir != "/" {
+		t.Fatalf("env = %q dir = %q", cmd.Env, cmd.Dir)
+	}
+}
+
+func TestCLIResolverPodmanTimeoutKillsDescendants(t *testing.T) {
+	dir := t.TempDir()
+	// The backgrounded sleep inherits stdout, like a Podman child that
+	// re-executed into the user namespace and was then stopped.
+	script := "#!/bin/sh\nsleep 30 &\nsleep 30\n"
+	if err := os.WriteFile(filepath.Join(dir, "podman"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	started := time.Now()
+	_, err := (CLIResolver{Timeout: 200 * time.Millisecond}).InspectPodmanContainer(context.Background(), os.Geteuid(), "trainer")
+	if err == nil {
+		t.Fatal("hung podman inspect succeeded")
+	}
+	if elapsed := time.Since(started); elapsed > 3*time.Second {
+		t.Fatalf("hung podman inspect returned after %v, want the timeout plus the wait delay", elapsed)
 	}
 }
 

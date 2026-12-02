@@ -1163,6 +1163,11 @@ func setSoftClaimRuntimeIdentity(claim *model.SoftClaim, authorization model.Aut
 			claim.RuntimeContainerID = info.ContainerID
 			return
 		}
+	case model.ModePodman:
+		if target := normalizeCgroupPath(info.Podman.Cgroup); target != "" {
+			claim.RuntimeCgroup = target
+			return
+		}
 	case model.ModeBare:
 		target := normalizeCgroupPath(authorization.CgroupRel)
 		if target == "" {
@@ -1293,6 +1298,8 @@ func (a Authorizer) authorizationScopeMatchesForEviction(ctx context.Context, au
 			return false, fmt.Errorf("resolve k8s scope for authorization %s: %w", authorization.ID, err)
 		}
 		return wildcardMatch(authorization.Namespace, ns), nil
+	case model.ModePodman:
+		return a.podmanScopeMatches(ctx, authorization, info)
 	case model.ModeUser:
 		if info.UID < 0 {
 			return false, fmt.Errorf("resolve user scope for authorization %s: process uid is unavailable", authorization.ID)
@@ -1378,6 +1385,48 @@ func (a Authorizer) leaseScopeMatchesForEviction(ctx context.Context, lease mode
 	default:
 		return false, nil
 	}
+}
+
+// podmanScopeMatches reports whether info runs in the Podman container that
+// authorization names. The owner comes from the user@<uid>.service ancestor of
+// the cgroup, which only systemd creates. A rootless owner controls both the
+// cgroups below it and its own Podman store, so asking that Podman adds no
+// assurance and would let the owner stall the enforcement pass: rootless rules
+// match the exact container ID from the cgroup alone. For rootful Podman the
+// cgroup only nominates a container, and root's Podman must confirm that the
+// container exists and that the process runs inside its cgroup.
+func (a Authorizer) podmanScopeMatches(ctx context.Context, authorization model.Authorization, info model.ProcInfo) (bool, error) {
+	scope := info.Podman
+	if scope.ID == "" || scope.OwnerUID != authorization.UID {
+		return false, nil
+	}
+	exact := authorization.ContainerPattern == ""
+	if exact && !sameContainer(scope.ID, authorization.ContainerID) {
+		return false, nil
+	}
+	if scope.OwnerUID != 0 {
+		return exact, nil
+	}
+	inspector, ok := a.Runtime.(runtime.PodmanInspector)
+	if !ok {
+		return false, fmt.Errorf("resolve podman scope for authorization %s: podman resolver is unavailable", authorization.ID)
+	}
+	container, err := inspector.InspectPodmanContainer(ctx, scope.OwnerUID, scope.ID)
+	if err != nil {
+		if errors.Is(err, runtime.ErrNotFound) {
+			return false, nil
+		}
+		return false, fmt.Errorf("resolve podman scope for authorization %s: %w", authorization.ID, err)
+	}
+	cgroup := normalizeCgroupPath(container.CgroupPath)
+	if container.ID != scope.ID || (path.Base(cgroup) != "libpod-"+scope.ID+".scope" && path.Base(cgroup) != "libpod-"+scope.ID) ||
+		!bareCgroupMatches(info.Cgroup, cgroup, "") {
+		return false, nil
+	}
+	if authorization.ContainerPattern != "" {
+		return wildcardMatch(authorization.ContainerPattern, container.Name), nil
+	}
+	return true, nil
 }
 
 func bareCgroupMatches(raw, relative, absolute string) bool {

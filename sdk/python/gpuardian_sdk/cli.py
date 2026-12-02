@@ -64,14 +64,22 @@ def build_parser() -> argparse.ArgumentParser:
     allow = commands.add_parser("allow", help="Authorize a workload scope on a node.")
     allow_modes = allow.add_subparsers(dest="allow_mode", required=True)
     allow_specs = (
-        ("docker", "--container", "Container name, ID, or supported pattern."),
-        ("k8s", "--namespace", "Kubernetes namespace."),
-        ("user", "--user", "Linux username."),
+        ("docker", (("--container", "Container name, ID, or supported pattern."),)),
+        (
+            "podman",
+            (
+                ("--container", "Container name, ID, or supported pattern."),
+                ("--owner", "Linux user whose Podman store holds the container; root for rootful Podman."),
+            ),
+        ),
+        ("k8s", (("--namespace", "Kubernetes namespace."),)),
+        ("user", (("--user", "Linux username."),)),
     )
-    for mode, option, help_text in allow_specs:
+    for mode, options in allow_specs:
         child = allow_modes.add_parser(mode)
         _add_node_argument(child)
-        child.add_argument(option, required=True, help=help_text)
+        for option, help_text in options:
+            child.add_argument(option, required=True, help=help_text)
         child.add_argument("--run-name", default="Claimed run", help="Activity label.")
         child.set_defaults(handler=_allow)
 
@@ -258,6 +266,7 @@ def _allow(client: GpuardianClient, args: argparse.Namespace) -> Any:
             container=getattr(args, "container", None),
             namespace=getattr(args, "namespace", None),
             user=getattr(args, "user", None),
+            owner=getattr(args, "owner", None),
         ),
     )
 

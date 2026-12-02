@@ -152,10 +152,21 @@ uses the standard-library `unittest` runner shown above.
 - **Dev and prod share `/var/lib/gpuardian-web` as a bind mount path inside
   the container** but dev points the host side at `.dev/web`. Don't confuse
   the two — dev state must stay under `.dev/`.
-- **`gpuardian run -- docker run ...` is unsupported.** Docker puts the
-  workload in a different cgroup; authorize the container instead with
-  `gpuardian allow docker --container <name>`. Keep this invariant in any
-  enforcement changes.
+- **`gpuardian run -- docker run ...` is unsupported**, and so is
+  `podman run`. The engine puts the workload in a different cgroup; authorize
+  the container instead with `gpuardian allow docker --container <name>` or
+  `gpuardian allow podman --container <name> [--owner <user>]`. Keep this
+  invariant in any enforcement changes.
+- **Podman containers live in `ProcInfo.Podman`, never in
+  `ProcInfo.ContainerID`.** A rootless user can name a cgroup
+  `libpod-<any id>` inside their delegated subtree. Keep Docker and Kubernetes
+  matching on `ContainerID` so a Podman cgroup can never satisfy them.
+- **Never run a rootless user's Podman during an enforcement pass.** The owner
+  controls how long it takes to answer, and every pass shares one deadline with
+  its kills. `enforce.podmanScopeMatches` therefore matches rootless rules on
+  the `user@<uid>.service` owner and exact container ID alone, and only rootful
+  rules call `podman container inspect` (as root). Rootless lookups happen only
+  when a rule is created, one at a time per owner (`acquirePodmanLookup`).
 - **Command-path bypasses are UID-0 only** (unprivileged mount namespaces can
   spoof executable paths). Prefer PID bypasses. See `bypass` in `main.go`.
 - **The gateway image is `read_only: true` with `cap_drop: [ALL]` and

@@ -6,9 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"os/user"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -46,6 +51,21 @@ type DockerContainer struct {
 // DockerContainerLister lists every Docker container on the host in one call.
 type DockerContainerLister interface {
 	DockerContainers(ctx context.Context) ([]DockerContainer, error)
+}
+
+// PodmanContainer is what `podman container inspect` reports for one
+// container. CgroupPath is the container's cgroup, which the processes of the
+// container run in or below.
+type PodmanContainer struct {
+	ID         string
+	Name       string
+	CgroupPath string
+}
+
+// PodmanInspector inspects a container in the Podman store that ownerUID
+// owns: 0 is rootful Podman, any other UID is that user's rootless store.
+type PodmanInspector interface {
+	InspectPodmanContainer(ctx context.Context, ownerUID int, nameOrID string) (PodmanContainer, error)
 }
 
 var ErrNotFound = errors.New("runtime object not found")
@@ -94,15 +114,15 @@ type podListCall struct {
 	err  error
 }
 
-type cacheEntry struct {
-	value     string
+type cacheEntry[T any] struct {
+	value     T
 	err       error
 	expiresAt time.Time
 }
 
-type resolveCall struct {
+type resolveCall[T any] struct {
 	done  chan struct{}
-	value string
+	value T
 	err   error
 }
 
@@ -130,10 +150,12 @@ type CachedResolver struct {
 	TTL  time.Duration
 
 	mu              sync.Mutex
-	dockerIDs       map[string]cacheEntry
-	dockerNames     map[string]cacheEntry
-	dockerIDCalls   map[string]*resolveCall
-	dockerNameCalls map[string]*resolveCall
+	dockerIDs       map[string]cacheEntry[string]
+	dockerNames     map[string]cacheEntry[string]
+	dockerIDCalls   map[string]*resolveCall[string]
+	dockerNameCalls map[string]*resolveCall[string]
+	podman          map[string]cacheEntry[PodmanContainer]
+	podmanCalls     map[string]*resolveCall[PodmanContainer]
 	workloads       map[string]workloadCacheEntry
 	workloadCalls   map[string]*workloadResolveCall
 	now             func() time.Time
@@ -190,8 +212,9 @@ func (b *boundedOutput) Write(data []byte) (int, error) {
 func NewCachedResolver(base Resolver) *CachedResolver {
 	return &CachedResolver{
 		Base:      base,
-		dockerIDs: make(map[string]cacheEntry), dockerNames: make(map[string]cacheEntry),
-		dockerIDCalls: make(map[string]*resolveCall), dockerNameCalls: make(map[string]*resolveCall),
+		dockerIDs: make(map[string]cacheEntry[string]), dockerNames: make(map[string]cacheEntry[string]),
+		dockerIDCalls: make(map[string]*resolveCall[string]), dockerNameCalls: make(map[string]*resolveCall[string]),
+		podman: make(map[string]cacheEntry[PodmanContainer]), podmanCalls: make(map[string]*resolveCall[PodmanContainer]),
 		workloads: make(map[string]workloadCacheEntry), workloadCalls: make(map[string]*workloadResolveCall),
 		now: time.Now,
 	}
@@ -199,15 +222,38 @@ func NewCachedResolver(base Resolver) *CachedResolver {
 
 func (r *CachedResolver) ResolveDockerContainer(ctx context.Context, nameOrID string) (string, error) {
 	key := strings.TrimSpace(nameOrID)
-	return r.resolve(ctx, r.dockerIDs, r.dockerIDCalls, key, r.successTTL(defaultResolverTTL), func() (string, error) {
+	return resolveCached(ctx, r, r.dockerIDs, r.dockerIDCalls, key, r.successTTL(defaultResolverTTL), func() (string, error) {
 		return r.Base.ResolveDockerContainer(ctx, nameOrID)
 	})
 }
 
 func (r *CachedResolver) DockerContainerName(ctx context.Context, containerID string) (string, error) {
 	key := strings.ToLower(strings.TrimSpace(containerID))
-	return r.resolve(ctx, r.dockerNames, r.dockerNameCalls, key, r.successTTL(defaultDockerNameTTL), func() (string, error) {
+	return resolveCached(ctx, r, r.dockerNames, r.dockerNameCalls, key, r.successTTL(defaultDockerNameTTL), func() (string, error) {
 		return r.Base.DockerContainerName(ctx, containerID)
+	})
+}
+
+// InspectPodmanContainer caches inspections per owner. A full container ID
+// keeps its answer as long as a Docker name does; a name or ID prefix must
+// follow container replacement, so it expires as fast as a Docker name-to-ID
+// resolution.
+func (r *CachedResolver) InspectPodmanContainer(ctx context.Context, ownerUID int, nameOrID string) (PodmanContainer, error) {
+	if r == nil {
+		return PodmanContainer{}, errors.New("runtime resolver is unavailable")
+	}
+	inspector, ok := r.Base.(PodmanInspector)
+	if !ok {
+		return PodmanContainer{}, errors.New("podman resolver is unavailable")
+	}
+	nameOrID = strings.TrimSpace(nameOrID)
+	ttl := defaultResolverTTL
+	if isContainerID(nameOrID) {
+		ttl = defaultDockerNameTTL
+	}
+	key := strconv.Itoa(ownerUID) + "/" + nameOrID
+	return resolveCached(ctx, r, r.podman, r.podmanCalls, key, r.successTTL(ttl), func() (PodmanContainer, error) {
+		return inspector.InspectPodmanContainer(ctx, ownerUID, nameOrID)
 	})
 }
 
@@ -323,9 +369,10 @@ func (r *CachedResolver) KubernetesWorkloadForContainer(ctx context.Context, con
 	return value, err
 }
 
-func (r *CachedResolver) resolve(ctx context.Context, cache map[string]cacheEntry, calls map[string]*resolveCall, key string, successTTL time.Duration, call func() (string, error)) (string, error) {
+func resolveCached[T any](ctx context.Context, r *CachedResolver, cache map[string]cacheEntry[T], calls map[string]*resolveCall[T], key string, successTTL time.Duration, call func() (T, error)) (T, error) {
+	var zero T
 	if r == nil || r.Base == nil {
-		return "", errors.New("runtime resolver is unavailable")
+		return zero, errors.New("runtime resolver is unavailable")
 	}
 	now := r.nowTime()
 	r.mu.Lock()
@@ -343,10 +390,10 @@ func (r *CachedResolver) resolve(ctx context.Context, cache map[string]cacheEntr
 		case <-pending.done:
 			return pending.value, pending.err
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return zero, ctx.Err()
 		}
 	}
-	pending := &resolveCall{done: make(chan struct{})}
+	pending := &resolveCall[T]{done: make(chan struct{})}
 	calls[key] = pending
 	r.mu.Unlock()
 
@@ -371,7 +418,7 @@ func (r *CachedResolver) resolve(ctx context.Context, cache map[string]cacheEntr
 		if err != nil {
 			ttl = r.successTTL(defaultResolverTTL)
 		}
-		cache[key] = cacheEntry{value: value, err: err, expiresAt: completedAt.Add(ttl)}
+		cache[key] = cacheEntry[T]{value: value, err: err, expiresAt: completedAt.Add(ttl)}
 	}
 	pending.value = value
 	pending.err = err
@@ -447,6 +494,126 @@ func (r CLIResolver) DockerContainers(ctx context.Context) ([]DockerContainer, e
 		return nil, err
 	}
 	return parseDockerContainers(out)
+}
+
+// InspectPodmanContainer runs `podman container inspect` as ownerUID so a
+// rootless user's store is read with that user's identity and environment.
+func (r CLIResolver) InspectPodmanContainer(ctx context.Context, ownerUID int, nameOrID string) (PodmanContainer, error) {
+	nameOrID = strings.TrimSpace(nameOrID)
+	if nameOrID == "" {
+		return PodmanContainer{}, errors.New("container name/id is required")
+	}
+	if ownerUID < 0 {
+		return PodmanContainer{}, errors.New("podman owner uid is invalid")
+	}
+	ctx, cancel := r.withTimeout(ctx)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "podman", "container", "inspect", "--", nameOrID)
+	// Rootless Podman re-executes itself into the owner's user namespace, and
+	// the owner can signal those processes. Killing the whole group and
+	// bounding the wait for its pipes keeps a stopped descendant from holding
+	// the lookup open past its deadline.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+			return err
+		}
+		return nil
+	}
+	cmd.WaitDelay = time.Second
+	if ownerUID != os.Geteuid() {
+		if err := runAsUser(cmd, ownerUID); err != nil {
+			return PodmanContainer{}, err
+		}
+	}
+	out, err := limitedOutput(cmd, "podman")
+	if err != nil {
+		if commandReportsNotFound(err) {
+			return PodmanContainer{}, fmt.Errorf("%w: podman container", ErrNotFound)
+		}
+		return PodmanContainer{}, err
+	}
+	return parsePodmanInspect(out)
+}
+
+func parsePodmanInspect(out []byte) (PodmanContainer, error) {
+	var rows []struct {
+		ID    string `json:"Id"`
+		Name  string `json:"Name"`
+		State struct {
+			CgroupPath string `json:"CgroupPath"`
+		} `json:"State"`
+	}
+	if err := json.Unmarshal(out, &rows); err != nil {
+		return PodmanContainer{}, fmt.Errorf("decode podman inspect: %w", err)
+	}
+	if len(rows) != 1 {
+		return PodmanContainer{}, fmt.Errorf("podman inspect returned %d containers", len(rows))
+	}
+	container := PodmanContainer{
+		ID:         strings.ToLower(strings.TrimSpace(rows[0].ID)),
+		Name:       strings.TrimSpace(rows[0].Name),
+		CgroupPath: strings.TrimSpace(rows[0].State.CgroupPath),
+	}
+	if !isContainerID(container.ID) {
+		return PodmanContainer{}, errors.New("podman inspect returned an invalid container id")
+	}
+	if container.Name == "" {
+		return PodmanContainer{}, errors.New("podman inspect returned an empty container name")
+	}
+	return container, nil
+}
+
+// userRuntimeRoot holds the per-user runtime directories that systemd-logind
+// creates for users with a session or lingering.
+var userRuntimeRoot = "/run/user"
+
+// runAsUser makes cmd run as uid with the environment rootless Podman reads
+// its store and runtime directory from. Supplementary groups are dropped:
+// reading the user's own store needs none. Rootless containers that
+// GPUardian can match run under the user's systemd manager, which owns the
+// runtime directory, so an account without one has no store worth inspecting.
+func runAsUser(cmd *exec.Cmd, uid int) error {
+	identity, err := user.LookupId(strconv.Itoa(uid))
+	if err != nil {
+		return fmt.Errorf("lookup podman owner uid %d: %w", uid, err)
+	}
+	gid, err := strconv.ParseUint(identity.Gid, 10, 32)
+	if err != nil {
+		return fmt.Errorf("parse gid of podman owner uid %d: %w", uid, err)
+	}
+	runtimeDir := filepath.Join(userRuntimeRoot, strconv.Itoa(uid))
+	if info, err := os.Stat(runtimeDir); err != nil || !info.IsDir() {
+		return fmt.Errorf("podman owner %s has no systemd user session (%s is missing)", identity.Username, runtimeDir)
+	}
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.Credential = &syscall.Credential{
+		Uid: uint32(uid), Gid: uint32(gid), Groups: []uint32{uint32(gid)},
+	}
+	cmd.Dir = "/"
+	cmd.Env = []string{
+		"HOME=" + identity.HomeDir,
+		"USER=" + identity.Username,
+		"LOGNAME=" + identity.Username,
+		"XDG_RUNTIME_DIR=" + runtimeDir,
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=" + runtimeDir + "/bus",
+		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+	}
+	return nil
+}
+
+func isContainerID(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for _, char := range value {
+		if (char < '0' || char > '9') && (char < 'a' || char > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // parseDockerContainers reads `docker ps --format '{{.ID}}\t{{.Names}}'`
@@ -678,9 +845,12 @@ func (r CLIResolver) withTimeout(ctx context.Context) (context.Context, context.
 }
 
 func limitedCommandOutput(ctx context.Context, name string, args ...string) ([]byte, error) {
+	return limitedOutput(exec.CommandContext(ctx, name, args...), name)
+}
+
+func limitedOutput(cmd *exec.Cmd, name string) ([]byte, error) {
 	output := boundedOutput{limit: maxRuntimeOutputBytes}
 	errorOutput := boundedOutput{limit: maxRuntimeErrorBytes}
-	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Stdout = &output
 	cmd.Stderr = &errorOutput
 	if err := cmd.Run(); err != nil {
@@ -701,6 +871,8 @@ func commandReportsNotFound(err error) bool {
 	switch commandErr.name {
 	case "docker":
 		return strings.Contains(stderr, "no such object") || strings.Contains(stderr, "no such container")
+	case "podman":
+		return strings.Contains(stderr, "no such container") || strings.Contains(stderr, "no container with name or id")
 	case "crictl":
 		return strings.Contains(stderr, "code = notfound")
 	default:

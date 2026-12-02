@@ -398,6 +398,36 @@ func TestManagedGatewayIgnoresClientKeyIdentity(t *testing.T) {
 	}
 }
 
+func TestGatewayPodmanAllowRequiresOwner(t *testing.T) {
+	server, client, serverID := newAuthzServer(t)
+	handler := server.routes()
+	userCookie := testSessionCookie(t, server, "alice", RoleUser)
+	endpoint := "/api/servers/" + serverID + "/allow"
+	for _, test := range []struct {
+		name   string
+		body   string
+		status int
+	}{
+		{"missing owner", `{"id":"tok_alice","mode":"podman","container":"trainer"}`, http.StatusBadRequest},
+		{"blank owner", `{"id":"tok_alice","mode":"podman","container":"trainer","owner":"  "}`, http.StatusBadRequest},
+		{"rootless owner", `{"id":"tok_alice","mode":"podman","container":"trainer","owner":" alice "}`, http.StatusCreated},
+		{"rootful owner", `{"id":"tok_alice","mode":"podman","container":"trainer","owner":"root"}`, http.StatusCreated},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			response := requestJSON(handler, http.MethodPost, endpoint, test.body, userCookie)
+			if response.Code != test.status {
+				t.Fatalf("status = %d, want %d, body=%s", response.Code, test.status, response.Body.String())
+			}
+		})
+	}
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	if len(client.allowed) != 2 || client.allowed[0].Mode != model.ModePodman ||
+		client.allowed[0].Owner != "alice" || client.allowed[1].Owner != "root" || client.allowed[0].Container != "trainer" {
+		t.Fatalf("forwarded podman allow args = %+v", client.allowed)
+	}
+}
+
 func newAuthzServer(t *testing.T) (*Server, *authzNodeClient, string) {
 	t.Helper()
 	tmp := t.TempDir()

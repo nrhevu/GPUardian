@@ -24,8 +24,8 @@ servers. It provides:
 - a token-authenticated Python SDK for automating gateway operations.
 
 GPUardian uses monitor-and-kill enforcement; it is not kernel-level device
-isolation. A user with root, sudo, or root-equivalent Docker access can bypass
-it.
+isolation. A user with root, sudo, root-equivalent Docker access, or rootful
+Podman access can bypass it.
 
 This README is the complete production installation and user guide. Production
 requires HTTPS for both the node API and web gateway. For a production install
@@ -52,6 +52,7 @@ the web gateway runs in Docker.
   - NVIDIA: the NVIDIA driver with a working `nvidia-smi` command
 - Root access on the GPU nodes and gateway host
 - Docker Engine with the Compose plugin on the gateway host
+- Podman on GPU nodes that run Podman workloads
 - OpenSSL
 - Go 1.25 or newer and Node.js LTS with npm for local builds
 - A CA capable of issuing TLS server certificates
@@ -435,8 +436,8 @@ Everything after `--` is the workload command. Child processes inherit the
 authorization. `--name` is optional; for claimed-mode keys it becomes the run
 name shown in Dashboard → GPU Activity.
 
-Do not use `gpuardian run -- docker run ...`; Docker places the real workload
-in a different cgroup. Authorize the container instead:
+Do not wrap `docker run` or `podman run` with `gpuardian run`; the engine places
+the real workload in a different cgroup. Authorize the container instead:
 
 ```bash
 KEY=gk_xxx gpuardian allow docker --container trainer --run-name "GLM TP4 benchmark"
@@ -453,11 +454,51 @@ KEY=gk_xxx gpuardian allow user --name alice --run-name "GLM TP4 benchmark"
 `allow` authorization. Without a name, the dashboard keeps the default
 `Claimed run` label.
 
-Docker rules may use an exact future container name or a wildcard such as
-`trainer*`; both are stored immediately even when no matching container is
-running. Use the narrowest scope possible. Wildcard Kubernetes namespaces and
+Docker and rootful Podman rules may use an exact future container name or a
+wildcard such as `trainer*`; both are stored immediately even when no matching
+container is running. Use the narrowest scope possible. Wildcard Kubernetes namespaces and
 usernames remain admin-only because they can authorize more workloads than
 intended.
+
+### Authorize Podman containers
+
+A Podman rule belongs to one Podman store. `--owner` names the Linux user that
+owns the store. Without `--owner`, the daemon uses the caller's own store: the
+rootless store of a regular user, or rootful Podman when the caller is root.
+
+```bash
+# Rootless container of the current user: create it, allow it, then start it
+podman create --name trainer --device /dev/kfd --device /dev/dri --group-add keep-groups IMAGE CMD
+KEY=gk_xxx gpuardian allow podman --container trainer
+podman start trainer
+
+# Rootful container (podman run as root)
+sudo env KEY=gk_xxx gpuardian allow podman --container trainer
+
+# Root authorizes another user's rootless container
+sudo env KEY=gk_xxx gpuardian allow podman --container trainer --owner alice
+```
+
+Regular users can authorize only their own rootless containers. The web UI and
+`gpuardian-sdk allow podman` always require the owner, because the gateway acts
+as root on the node: enter the Linux user that ran `podman create`, or `root`
+for rootful Podman.
+
+A rootless rule names one container that already exists, by name or ID; the
+daemon stores its full ID. Wildcards and names of containers that do not exist
+yet work only for rootful Podman. Use `podman create`, then `allow`, then
+`podman start`, so the container never touches a reserved GPU unauthorized.
+
+The daemon identifies a Podman workload by its `libpod-<id>` cgroup. For
+rootless Podman, the owner is the user whose systemd manager
+(`user@<uid>.service`) contains that cgroup, and the rule matches on owner and
+container ID alone. For rootful Podman, the daemon also runs
+`podman container inspect` as root to confirm the container and its cgroup.
+Rootless Podman therefore needs cgroup v2 with the systemd cgroup manager, and
+the owner needs a login session or lingering (`loginctl enable-linger <user>`)
+so that `/run/user/<uid>` exists when the rule is created. Containers started
+with `--cgroups=disabled` stay in the caller's cgroup and cannot be authorized
+by container.
 
 ### Inspect status and keys
 
@@ -534,6 +575,7 @@ gpuardian daemon [--dry-run]
 gpuardian register (--reserved | --claimed)
 KEY=... gpuardian run [--name <name>] -- <command>
 KEY=... gpuardian allow docker --container <name-or-id> [--run-name <name>]
+KEY=... gpuardian allow podman --container <name-or-id> [--owner <linux-user>] [--run-name <name>]
 KEY=... gpuardian allow k8s --namespace <name> [--run-name <name>]
 KEY=... gpuardian allow user --name <name> [--run-name <name>]
 KEY=... gpuardian status

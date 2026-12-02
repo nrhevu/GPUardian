@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -41,11 +42,21 @@ func (r *scriptedResolver) KubernetesWorkloadForContainer(context.Context, strin
 	return r.workload, r.err
 }
 
+func (r *scriptedResolver) InspectPodmanContainer(_ context.Context, ownerUID int, nameOrID string) (PodmanContainer, error) {
+	r.count("podman")
+	r.count(fmt.Sprintf("podman/%d", ownerUID))
+	return PodmanContainer{ID: strings.Repeat("a", 64), Name: nameOrID}, r.err
+}
+
 func TestCachedResolverLifetimes(t *testing.T) {
 	complete := KubernetesWorkload{Namespace: "training", PodName: "trainer-0", ContainerName: "worker"}
 	dockerName := func(r *CachedResolver) { _, _ = r.DockerContainerName(context.Background(), "abc") }
 	dockerID := func(r *CachedResolver) { _, _ = r.ResolveDockerContainer(context.Background(), "trainer") }
 	workload := func(r *CachedResolver) { _, _ = r.KubernetesWorkloadForContainer(context.Background(), "abc") }
+	podmanID := func(r *CachedResolver) {
+		_, _ = r.InspectPodmanContainer(context.Background(), 1000, strings.Repeat("a", 64))
+	}
+	podmanName := func(r *CachedResolver) { _, _ = r.InspectPodmanContainer(context.Background(), 1000, "trainer") }
 	tests := []struct {
 		name   string
 		base   scriptedResolver
@@ -68,6 +79,12 @@ func TestCachedResolverLifetimes(t *testing.T) {
 			cachedFor: defaultDockerNameTTL - time.Second, expiresBy: defaultDockerNameTTL},
 		{name: "kubernetes failure", base: scriptedResolver{err: ErrNotFound}, lookup: workload, kind: "workload",
 			cachedFor: defaultResolverTTL - time.Second, expiresBy: defaultResolverTTL},
+		{name: "podman container id", base: scriptedResolver{}, lookup: podmanID, kind: "podman",
+			cachedFor: defaultDockerNameTTL - time.Second, expiresBy: defaultDockerNameTTL},
+		{name: "podman container name", base: scriptedResolver{}, lookup: podmanName, kind: "podman",
+			cachedFor: defaultResolverTTL - time.Second, expiresBy: defaultResolverTTL},
+		{name: "podman failure", base: scriptedResolver{err: errors.New("podman unavailable")}, lookup: podmanID, kind: "podman",
+			cachedFor: defaultResolverTTL - time.Second, expiresBy: defaultResolverTTL},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -87,6 +104,19 @@ func TestCachedResolverLifetimes(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCachedResolverKeepsPodmanOwnersApart(t *testing.T) {
+	base := &scriptedResolver{}
+	resolver := NewCachedResolver(base)
+	for _, owner := range []int{1000, 1000, 1001, 0} {
+		if _, err := resolver.InspectPodmanContainer(context.Background(), owner, "trainer"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if base.calls["podman/1000"] != 1 || base.calls["podman/1001"] != 1 || base.calls["podman/0"] != 1 {
+		t.Fatalf("podman inspections per owner = %v, want one each", base.calls)
 	}
 }
 

@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"gpuardian/internal/model"
 )
 
 func TestFSReaderInfoUsesExeAndStartTime(t *testing.T) {
@@ -103,6 +105,37 @@ func TestExtractContainerIDRequiresRuntimeOwnedCgroupShape(t *testing.T) {
 	cgroupFSNested := "0::/kubepods/burstable/pod-workload/" + id + "/docker-" + spoofed + ".scope"
 	if got := ExtractContainerID(cgroupFSNested); got != id {
 		t.Fatalf("cgroupfs delegated scope selected %q, want immediate pod child %q", got, id)
+	}
+}
+
+func TestExtractPodmanScope(t *testing.T) {
+	id := strings.Repeat("a", 64)
+	inner := strings.Repeat("b", 64)
+	rootless := "/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-" + id + ".scope"
+	tests := []struct {
+		name   string
+		cgroup string
+		want   model.PodmanScope
+	}{
+		{"rootful systemd", "0::/machine.slice/libpod-" + id + ".scope", model.PodmanScope{ID: id, Cgroup: "/machine.slice/libpod-" + id + ".scope"}},
+		{"rootful pod", "0::/machine.slice/machine-libpod_pod_123.slice/libpod-" + id + ".scope/container",
+			model.PodmanScope{ID: id, Cgroup: "/machine.slice/machine-libpod_pod_123.slice/libpod-" + id + ".scope"}},
+		{"rootful cgroupfs", "0::/libpod_parent/libpod-" + id, model.PodmanScope{ID: id, Cgroup: "/libpod_parent/libpod-" + id}},
+		{"cgroup v1", "12:pids:/machine.slice/libpod-" + id + ".scope\n0::/", model.PodmanScope{ID: id, Cgroup: "/machine.slice/libpod-" + id + ".scope"}},
+		{"rootless", "0::" + rootless + "/container", model.PodmanScope{ID: id, OwnerUID: 1000, Cgroup: rootless}},
+		{"upper case id", "0::/machine.slice/libpod-" + strings.ToUpper(id) + ".scope", model.PodmanScope{ID: id, Cgroup: "/machine.slice/libpod-" + strings.ToUpper(id) + ".scope"}},
+		{"nested container keeps the outermost", "0::" + rootless + "/libpod-" + inner + ".scope", model.PodmanScope{ID: id, OwnerUID: 1000, Cgroup: rootless}},
+		{"conmon", "0::/machine.slice/libpod-conmon-" + id + ".scope", model.PodmanScope{}},
+		{"pod slice only", "0::/machine.slice/machine-libpod_pod_" + id + ".slice", model.PodmanScope{}},
+		{"docker", "0::/system.slice/docker-" + id + ".scope", model.PodmanScope{}},
+		{"id prefix only", "0::/machine.slice/libpod-" + id[:12] + ".scope", model.PodmanScope{}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := ExtractPodmanScope(test.cgroup); got != test.want {
+				t.Fatalf("ExtractPodmanScope(%q) = %+v, want %+v", test.cgroup, got, test.want)
+			}
+		})
 	}
 }
 

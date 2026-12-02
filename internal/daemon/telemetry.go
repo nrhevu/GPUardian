@@ -614,6 +614,9 @@ func (s *Server) jobRuntimeContext(info model.ProcInfo, mode string) *telemetry.
 // for the caller to resolve later outside its locks.
 func (s *Server) buildJobRuntimeContext(info model.ProcInfo, mode string, cachedOnly bool) (_ *telemetry.RuntimeContext, lookupPending bool) {
 	value := telemetry.RuntimeContext{ContainerID: strings.TrimSpace(info.ContainerID)}
+	if value.ContainerID == "" {
+		value.ContainerID = info.Podman.ID
+	}
 	if info.UID >= 0 {
 		uid := info.UID
 		value.UID = &uid

@@ -713,6 +713,13 @@ func (s *Server) handleServerAction(w http.ResponseWriter, r *http.Request) {
 		}
 		args.ID = strings.TrimSpace(args.ID)
 		args.Mode = strings.TrimSpace(args.Mode)
+		args.Owner = strings.TrimSpace(args.Owner)
+		// The node runs as root, so an omitted owner would silently mean
+		// rootful Podman rather than the user's own rootless store.
+		if args.Mode == model.ModePodman && args.Owner == "" {
+			writeJSONError(w, http.StatusBadRequest, "podman owner is required")
+			return
+		}
 		if _, managedClient := s.Client.(ManagedKeyNodeAPI); managedClient {
 			key, keyErr := s.Users.FixedKeyForUser(session.User)
 			if keyErr != nil {

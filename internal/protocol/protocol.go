@@ -52,6 +52,15 @@ type DockerAllowArgs struct {
 	RunName   string `json:"run_name,omitempty"`
 }
 
+// PodmanAllowArgs authorizes a Podman container. Owner is the Linux user whose
+// Podman store holds the container: "root" for rootful Podman, another user
+// for that user's rootless store. Empty means the caller's own store.
+type PodmanAllowArgs struct {
+	Container string `json:"container"`
+	Owner     string `json:"owner,omitempty"`
+	RunName   string `json:"run_name,omitempty"`
+}
+
 type K8sAllowArgs struct {
 	Namespace string `json:"namespace"`
 	RunName   string `json:"run_name,omitempty"`
@@ -69,6 +78,7 @@ type AllowArgs struct {
 	Container string `json:"container,omitempty"`
 	Namespace string `json:"namespace,omitempty"`
 	User      string `json:"user,omitempty"`
+	Owner     string `json:"owner,omitempty"`
 	RunName   string `json:"run_name,omitempty"`
 }
 

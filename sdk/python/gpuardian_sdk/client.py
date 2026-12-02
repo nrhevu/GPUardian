@@ -306,8 +306,14 @@ class GpuardianClient:
         container: str | None = None,
         namespace: str | None = None,
         user: str | None = None,
+        owner: str | None = None,
     ) -> dict[str, Any]:
-        """POST /api/servers/{id}/allow — grant an authorization scope."""
+        """POST /api/servers/{id}/allow — grant an authorization scope.
+
+        ``owner`` names the Linux user whose Podman store holds a ``podman``
+        container: ``root`` for rootful Podman, otherwise that user's rootless
+        store.
+        """
         body: dict[str, Any] = {"mode": mode, "run_name": run_name}
         if container is not None:
             body["container"] = container
@@ -315,6 +321,8 @@ class GpuardianClient:
             body["namespace"] = namespace
         if user is not None:
             body["user"] = user
+        if owner is not None:
+            body["owner"] = owner
         return self._request(
             "POST",
             f"/api/servers/{quote(server_id, safe='')}/allow",

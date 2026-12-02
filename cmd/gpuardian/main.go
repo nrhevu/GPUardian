@@ -288,7 +288,7 @@ func parseRunInvocation(args []string) (string, []string, error) {
 
 func allowCommand(cfg config.Config, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: KEY=... gpuardian allow (docker|k8s|user) ...")
+		return errors.New("usage: KEY=... gpuardian allow (docker|podman|k8s|user) ...")
 	}
 	switch args[0] {
 	case "docker":
@@ -300,6 +300,18 @@ func allowCommand(cfg config.Config, args []string) error {
 			return err
 		}
 		return printRPC(cfg, "allow_docker", requiredToken(), protocol.DockerAllowArgs{Container: *container, RunName: strings.TrimSpace(*runName)})
+	case "podman":
+		fs := flag.NewFlagSet("allow podman", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		container := fs.String("container", "", "container name or id")
+		owner := fs.String("owner", "", "linux user whose podman store holds the container")
+		runName := fs.String("run-name", "", "claimed run name")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		return printRPC(cfg, "allow_podman", requiredToken(), protocol.PodmanAllowArgs{
+			Container: *container, Owner: strings.TrimSpace(*owner), RunName: strings.TrimSpace(*runName),
+		})
 	case "k8s":
 		fs := flag.NewFlagSet("allow k8s", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
@@ -707,6 +719,7 @@ func usageText() string {
   gpuardian register (--reserved | --claimed)
   KEY=... gpuardian run [--name <name>] -- <command>
   KEY=... gpuardian allow docker --container <name-or-id> [--run-name <name>]
+  KEY=... gpuardian allow podman --container <name-or-id> [--owner <linux-user>] [--run-name <name>]
   KEY=... gpuardian allow k8s --namespace <name> [--run-name <name>]
   KEY=... gpuardian allow user --name <name> [--run-name <name>]
   KEY=... gpuardian status  (root may omit KEY)

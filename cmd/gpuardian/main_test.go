@@ -118,6 +118,7 @@ func TestUsageTextShowsOnlyCurrentCommands(t *testing.T) {
 		"gpuardian register (--reserved | --claimed)",
 		"KEY=... gpuardian run [--name <name>] -- <command>",
 		"KEY=... gpuardian allow docker --container <name-or-id>",
+		"KEY=... gpuardian allow podman --container <name-or-id> [--owner <linux-user>]",
 		"KEY=... gpuardian allow user --name <name>",
 		"ROOT_KEY=... gpuardian show-keys",
 	} {

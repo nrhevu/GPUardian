@@ -82,6 +82,7 @@ Authorize an external workload scope:
 
 ```bash
 gpuardian-sdk allow docker --node node-a --container trainer --run-name training
+gpuardian-sdk allow podman --node node-a --container trainer --owner alice --run-name training
 gpuardian-sdk allow k8s --node node-a --namespace training --run-name training
 gpuardian-sdk allow user --node node-a --user alice --run-name training
 ```

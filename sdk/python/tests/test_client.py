@@ -62,6 +62,21 @@ class GpuardianClientRequestTests(unittest.TestCase):
         self.http = self.client._client
         self.http.next_response = httpx.Response(200, json={})
 
+    def test_allow_sends_podman_owner(self):
+        with patch("gpuardian_sdk.client.httpx.Client", FakeHTTPClient):
+            client = GpuardianClient("https://gateway.example", "ga_secret")
+            client._client.next_response = httpx.Response(201, json={"mode": "podman"})
+            client.allow("srv_alpha", mode="podman", run_name="nightly", container="trainer", owner="alice")
+            self.assertEqual(
+                client._client.requests[-1],
+                (
+                    "POST",
+                    "/api/servers/srv_alpha/allow",
+                    None,
+                    {"mode": "podman", "run_name": "nightly", "container": "trainer", "owner": "alice"},
+                ),
+            )
+
     def test_history_search_sends_include_summary_only_when_set(self):
         self.client.history_search(limit=50)
         self.client.history_search(limit=50, cursor="next", include_summary=False)
