@@ -159,6 +159,44 @@ func TestJobsLinkedThroughEitherAssociationCountOnce(t *testing.T) {
 	}
 }
 
+// TestJobLinkedToSeveralMatchedSessionsCountsOnce covers a job whose own
+// session falls outside a summary while job_sessions links it to two sessions
+// inside it, next to a job linked to the summary both ways.
+func TestJobLinkedToSeveralMatchedSessionsCountsOnce(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	createSearchSession(t, store, "first", "node-a", "server-a", "alice", "first", now.Add(-3*time.Hour), now.Add(-2*time.Hour), []int{0})
+	createSearchSession(t, store, "second", "node-a", "server-a", "alice", "second", now.Add(-2*time.Hour), now.Add(-time.Hour), []int{0})
+	createSearchSession(t, store, "elsewhere", "node-b", "server-b", "bob", "elsewhere", now.Add(-3*time.Hour), now.Add(-time.Hour), []int{0})
+	insertSearchJob(t, store, "node-b", "job-shared", "elsewhere", "authorized_process", "user", []string{"shared"}, 0, nil, now.Add(-150*time.Minute))
+	insertSearchJob(t, store, "node-a", "job-own", "first", "gpuardian_run", "run", []string{"own"}, 0, nil, now.Add(-170*time.Minute))
+	if _, err := store.DB().Exec(`INSERT INTO job_sessions(node_id,job_id,session_id) VALUES
+		('node-b','job-shared','first'),('node-b','job-shared','second'),('node-a','job-own','second')`); err != nil {
+		t.Fatal(err)
+	}
+	aliceOnly := SearchExpression{Groups: []SearchGroup{{Rules: []SearchRule{searchRule("owner", "equals", "alice")}}}}
+
+	for _, test := range []struct {
+		name    string
+		summary func() (DashboardSummary, error)
+	}{
+		{"summary by server", func() (DashboardSummary, error) { return store.Summary(ctx, SessionFilter{ServerID: "server-a"}) }},
+		{"summary by owner", func() (DashboardSummary, error) { return store.Summary(ctx, SessionFilter{Owner: "alice"}) }},
+		{"summary of every session", func() (DashboardSummary, error) { return store.Summary(ctx, SessionFilter{}) }},
+		{"search summary", func() (DashboardSummary, error) { return store.SearchSummary(ctx, aliceOnly) }},
+		{"daily summary", func() (DashboardSummary, error) { return store.RefreshDailySummary(ctx, "server-a", now) }},
+	} {
+		summary, err := test.summary()
+		if err != nil {
+			t.Fatalf("%s: %v", test.name, err)
+		}
+		if summary.Jobs != 2 {
+			t.Fatalf("%s jobs = %d, want 2", test.name, summary.Jobs)
+		}
+	}
+}
+
 func TestTextRulesKeepASCIICaseInsensitiveSemantics(t *testing.T) {
 	store := openTestStore(t)
 	ctx := context.Background()
@@ -376,7 +414,11 @@ func TestHotQueriesUseIndexes(t *testing.T) {
 						t.Fatalf("plan scans %s:\n%s", table, strings.Join(plan, "\n"))
 					}
 				}
-				if strings.Contains(line, "AUTOMATIC") {
+				// Probing a materialized matched CTE for a session indexes the
+				// matched sessions, never a table or the job set.
+				matchedProbe := line == "SEARCH own USING AUTOMATIC COVERING INDEX (session_id=?)" ||
+					line == "SEARCH prior USING AUTOMATIC COVERING INDEX (session_id=?)"
+				if strings.Contains(line, "AUTOMATIC") && !matchedProbe {
 					t.Fatalf("plan builds an automatic index:\n%s", strings.Join(plan, "\n"))
 				}
 			}

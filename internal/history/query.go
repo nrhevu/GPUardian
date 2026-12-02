@@ -355,17 +355,26 @@ func (s *Store) Summary(ctx context.Context, filter SessionFilter) (DashboardSum
 	return out, nil
 }
 
-// summaryJobCountSQL counts distinct jobs linked to the sessions matching
-// where (a " WHERE ..." clause over reservation_sessions r) by expanding the
-// matched sessions through jobs_session_idx and job_sessions_session_idx.
-// CROSS JOIN keeps the sessions as the outer loop.
+// summaryJobCountSQL counts the jobs linked to the sessions matching where (a
+// " WHERE ..." clause over reservation_sessions r).
 func summaryJobCountSQL(where string) string {
-	return `WITH matched AS (SELECT r.session_id FROM reservation_sessions r` + where + `), matched_jobs AS (
-		SELECT j.node_id,j.job_id FROM matched m CROSS JOIN jobs j WHERE j.session_id=m.session_id
-		UNION
-		SELECT j.node_id,j.job_id FROM matched m CROSS JOIN job_sessions js CROSS JOIN jobs j
-		WHERE js.session_id=m.session_id AND j.node_id=js.node_id AND j.job_id=js.job_id
-	) SELECT COUNT(DISTINCT node_id||':'||job_id) FROM matched_jobs`
+	return `WITH matched AS (SELECT r.session_id FROM reservation_sessions r` + where + `) SELECT ` + matchedJobCountSQL("")
+}
+
+// matchedJobCountSQL is an expression counting, once each, the jobs linked to
+// a session of the CTE matched through jobs.session_id or job_sessions and
+// passing jobPredicate (" AND ..." over j, bound once per term). The second
+// term takes a job only when its own session did not match, at its lowest
+// matched job_sessions link. Collecting the (node_id, job_id) pairs with UNION
+// or DISTINCT instead spills a temp b-tree the size of the job set, which
+// overflows the gateway's 16 MB /tmp tmpfs at about 100k jobs.
+func matchedJobCountSQL(jobPredicate string) string {
+	return `(SELECT COUNT(*) FROM matched m CROSS JOIN jobs j WHERE j.session_id=m.session_id` + jobPredicate + `)
+		+(SELECT COUNT(*) FROM matched m CROSS JOIN job_sessions js CROSS JOIN jobs j
+		WHERE js.session_id=m.session_id AND j.node_id=js.node_id AND j.job_id=js.job_id` + jobPredicate + `
+		AND NOT EXISTS(SELECT 1 FROM matched own WHERE own.session_id=j.session_id)
+		AND NOT EXISTS(SELECT 1 FROM job_sessions e CROSS JOIN matched prior
+			WHERE e.node_id=js.node_id AND e.job_id=js.job_id AND e.session_id<js.session_id AND prior.session_id=e.session_id))`
 }
 
 type queryRower interface {

@@ -136,25 +136,20 @@ func (s *Store) searchSummary(ctx context.Context, expression SearchExpression, 
 }
 
 // searchSummarySQL evaluates the session facts once: the matched sessions are
-// materialized and feed both the session aggregates and the distinct job
-// count. CROSS JOIN keeps the matched sessions as the outer loop so jobs are
-// reached through jobs_session_idx and job_sessions_session_idx; otherwise the
-// planner prefers scanning jobs against an automatic index on matched.
+// materialized and feed both the session aggregates and the job count. CROSS
+// JOIN keeps the matched sessions as the outer loop so jobs are reached through
+// jobs_session_idx and job_sessions_session_idx; otherwise the planner prefers
+// scanning jobs against an automatic index on matched.
 func searchSummarySQL(predicate string, withJobCount bool) string {
 	return sessionFactsCTE(withJobCount) + `, matched AS MATERIALIZED (
 		SELECT f.session_id,f.kind,f.duration_ms,f.gpu_count,f.observed_ms,f.busy_ms,f.utilization_integral
 		FROM session_facts f WHERE ` + predicate + `
-	), matched_jobs AS (
-		SELECT j.node_id,j.job_id FROM matched m CROSS JOIN jobs j WHERE j.session_id=m.session_id
-		UNION
-		SELECT j.node_id,j.job_id FROM matched m CROSS JOIN job_sessions js CROSS JOIN jobs j
-		WHERE js.session_id=m.session_id AND j.node_id=js.node_id AND j.job_id=js.job_id
 	) SELECT COUNT(*),
 		COUNT(CASE WHEN kind='reservation' THEN 1 END),COUNT(CASE WHEN kind='claimed_run' THEN 1 END),
 		COALESCE(SUM(CASE WHEN kind='reservation' THEN duration_ms*gpu_count ELSE 0 END),0),
 		COALESCE(SUM(CASE WHEN kind='reservation' THEN observed_ms ELSE 0 END),0),
 		COALESCE(SUM(observed_ms),0),COALESCE(SUM(busy_ms),0),
-		SUM(utilization_integral),(SELECT COUNT(*) FROM matched_jobs) FROM matched`
+		SUM(utilization_integral),` + matchedJobCountSQL("") + ` FROM matched`
 }
 
 // SearchPage returns one keyset-paginated list page. The common unfiltered,

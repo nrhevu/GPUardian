@@ -125,17 +125,9 @@ func (s *Store) computeDailySummary(ctx context.Context, serverID string, from, 
 		WHERE m.kind='reservation' AND g.minute_ms>=? AND g.minute_ms<?`, metricArgs...).Scan(&reservationObserved); err != nil {
 		return DashboardSummary{}, err
 	}
-	jobArgs := append(append([]any{}, cteArgs...), millis(from), millis(to))
-	if err := tx.QueryRowContext(ctx, cte+`, session_jobs AS (
-		SELECT m.session_id,j.node_id,j.job_id,j.started_at_ms,j.finished_at_ms,j.updated_at_ms
-		FROM matched m JOIN jobs j ON j.session_id=m.session_id
-		UNION
-		SELECT m.session_id,j.node_id,j.job_id,j.started_at_ms,j.finished_at_ms,j.updated_at_ms
-		FROM matched m JOIN job_sessions js ON js.session_id=m.session_id
-		JOIN jobs j ON j.node_id=js.node_id AND j.job_id=js.job_id
-	) SELECT COUNT(DISTINCT node_id||':'||job_id) FROM session_jobs
-		WHERE COALESCE(finished_at_ms,started_at_ms,updated_at_ms)>=?
-		AND COALESCE(started_at_ms,updated_at_ms)<?`, jobArgs...).Scan(&summary.Jobs); err != nil {
+	jobInWindow := ` AND COALESCE(j.finished_at_ms,j.started_at_ms,j.updated_at_ms)>=? AND COALESCE(j.started_at_ms,j.updated_at_ms)<?`
+	jobArgs := append(append([]any{}, cteArgs...), millis(from), millis(to), millis(from), millis(to))
+	if err := tx.QueryRowContext(ctx, cte+` SELECT `+matchedJobCountSQL(jobInWindow), jobArgs...).Scan(&summary.Jobs); err != nil {
 		return DashboardSummary{}, err
 	}
 	observed, busy, integral, _, err := nodeWideGPUMetricsBetween(ctx, tx, serverID, from, to)
