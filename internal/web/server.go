@@ -66,6 +66,7 @@ type Server struct {
 	reconcileSeen       map[string]reconcileState
 	leaseLimiter        *leaseRateLimiter
 	leaseNudge          chan struct{}
+	leaseCreates        leaseCreateFlights
 }
 
 type reconcileState struct {

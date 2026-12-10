@@ -367,15 +367,16 @@ func TestCreateKeepsLeasePendingWhenNodeSendsServerError(t *testing.T) {
 	}
 }
 
-func TestCreateForgetsLeaseWhenNodeSendsClientError(t *testing.T) {
+// Only a 4xx that carries a lease code is the daemon refusing the lease. Any
+// other answer leaves open whether the node created it.
+func TestCreateKeepsLeasePendingWhenNodeSendsClientErrorWithoutLeaseCode(t *testing.T) {
 	f := newLeaseFixture(t)
 	f.node.createFault = func(protocol.LeaseCreateArgs, *fakeLeaseNode) error {
 		return &NodeStatusError{Server: "node-a", Status: http.StatusUnauthorized, Message: "bad root key"}
 	}
-	wantStatus(t, f.do(http.MethodPost, "/api/leases", f.createBody("k", 1)), http.StatusServiceUnavailable, "node_unavailable")
-	list := wantStatus(t, f.do(http.MethodGet, "/api/leases", ""), http.StatusOK, "")
-	if len(list["leases"].([]any)) != 0 {
-		t.Fatalf("a refused create left a row: %v", list)
+	got := wantStatus(t, f.do(http.MethodPost, "/api/leases", f.createBody("k", 1)), http.StatusAccepted, "")
+	if got["state"] != "pending" || f.openRows() != 1 {
+		t.Fatalf("lease = %v with %d open rows", got, f.openRows())
 	}
 }
 
@@ -745,11 +746,6 @@ func TestNodeCreateRejectionsAsTheDaemonSendsThem(t *testing.T) {
 			name:       "node invalid_request is a rejection",
 			rejection:  &NodeStatusError{Status: http.StatusBadRequest, Message: "bad purpose", Lease: &protocol.LeaseError{Code: protocol.LeaseCodeInvalidRequest, Error: "bad purpose"}},
 			wantStatus: http.StatusBadRequest, wantCode: "invalid_request",
-		},
-		{
-			name:       "node internal_error becomes node_unavailable",
-			rejection:  &NodeStatusError{Status: http.StatusInternalServerError, Message: "no process list", Lease: &protocol.LeaseError{Code: "internal_error", Error: "no process list"}},
-			wantStatus: http.StatusServiceUnavailable, wantCode: "node_unavailable",
 		},
 	}
 	for _, test := range tests {

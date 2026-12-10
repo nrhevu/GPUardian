@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+	"sync"
 	"time"
 
 	"gpuardian/internal/history"
@@ -75,11 +76,21 @@ func (s *Server) createLease(w http.ResponseWriter, r *http.Request, account lea
 		apiErr.write(w)
 		return
 	}
+	ctx := operationContext(r)
+	hash := leaseRequestHash(req)
+	existing, err := s.History.ListLeases(ctx, history.LeaseFilter{Account: account.Name, IdempotencyKey: req.IdempotencyKey, Limit: 1})
+	if err != nil {
+		errInternal(err.Error()).write(w)
+		return
+	}
+	if len(existing) > 0 {
+		s.replayLease(ctx, w, existing[0], hash, req)
+		return
+	}
 	if !slices.Contains(account.AllowedNodes, req.Node) {
 		errNodeNotAllowed(req.Node).write(w)
 		return
 	}
-	ctx := operationContext(r)
 	record, apiErr := s.leaseNodeRecord(req.Node)
 	if apiErr != nil {
 		apiErr.write(w)
@@ -95,7 +106,7 @@ func (s *Server) createLease(w http.ResponseWriter, r *http.Request, account lea
 	}
 	row := history.LeaseRow{
 		ID: "lse_" + randomHex(12), Account: account.Name, Node: record.ID, IdempotencyKey: req.IdempotencyKey,
-		RequestHash: leaseRequestHash(req), State: history.LeasePending, GPUCount: req.GPUCount, GPUModel: req.GPUModel,
+		RequestHash: hash, State: history.LeasePending, GPUCount: req.GPUCount, GPUModel: req.GPUModel,
 		Purpose: req.Purpose, RefURL: req.RefURL, CreatedAt: s.nowTime().UTC().Truncate(time.Millisecond),
 	}
 	result, err := s.History.CreateLease(ctx, row, account.Quota)
@@ -106,68 +117,153 @@ func (s *Server) createLease(w http.ResponseWriter, r *http.Request, account lea
 	switch result.Outcome {
 	case history.LeaseOverQuota:
 		errQuotaExceeded(account.Quota, result.InUse, req.GPUCount).write(w)
-		return
-	case history.LeaseKeyConflict:
-		errKeyReused(result.Lease.ID).write(w)
-		return
-	case history.LeaseReplayed:
-		if result.Lease.State != history.LeasePending {
-			writeJSON(w, http.StatusOK, s.leaseView(result.Lease, record.Name))
-			return
-		}
-	}
-	created := result.Outcome == history.LeaseInserted
-	stored, pending, apiErr := s.confirmLease(ctx, record, result.Lease, req)
-	switch {
-	case apiErr != nil:
-		apiErr.write(w)
-	case pending:
-		writeJSON(w, http.StatusAccepted, s.leaseView(stored, record.Name))
-	case created:
-		writeJSON(w, http.StatusCreated, s.leaseView(stored, record.Name))
+	case history.LeaseInserted:
+		s.writeLeaseConfirmation(w, s.confirmLease(ctx, record, row.ID, req), record.Name, http.StatusCreated)
 	default:
-		writeJSON(w, http.StatusOK, s.leaseView(stored, record.Name))
+		// A request with the same key was stored after the lookup above.
+		s.replayLease(ctx, w, result.Lease, hash, req)
 	}
 }
 
-// confirmLease asks the node for the lease under the gateway's lease ID. The
-// node deduplicates on that ID, so calling again for a pending row is safe.
-//
-//	node answered           the row follows the node's lease
-//	node refused            the row is deleted so the key can be tried again
-//	request never arrived   the row is deleted, nothing could have happened
-//	no answer in time       the row stays pending; the caller repeats the call
-//
-// pending is true when the outcome is unknown.
-func (s *Server) confirmLease(ctx context.Context, record ServerRecord, row history.LeaseRow, req createLeaseRequest) (stored history.LeaseRow, pending bool, apiErr *leaseAPIError) {
-	args := protocol.LeaseCreateArgs{
-		LeaseID: row.ID, Holder: row.Account, GPUCount: row.GPUCount, GPUModel: row.GPUModel, TTLSeconds: req.TTLSeconds, Purpose: row.Purpose,
-	}
-	for _, workload := range req.Workloads {
-		args.Workloads = append(args.Workloads, protocol.LeaseWorkloadSpec{Runtime: workload.Runtime, Container: workload.Container})
-	}
-	nodeLease, err := s.Client.CreateLease(ctx, record, args)
-	if err == nil {
-		updated, updateErr := s.applyNodeLeaseToRow(ctx, row.ID, nodeLease)
-		if updateErr != nil {
-			return row, true, nil
-		}
-		return updated, updated.State == history.LeasePending, nil
-	}
-	var statusErr *NodeStatusError
+// replayLease answers a request whose idempotency key already has a row. A row
+// past pending answers from the table alone, whatever the node or the
+// account's settings are now. A pending row asks its node again.
+func (s *Server) replayLease(ctx context.Context, w http.ResponseWriter, row history.LeaseRow, hash string, req createLeaseRequest) {
 	switch {
-	case NodeNotReached(err):
-		s.forgetPendingLease(ctx, row.ID)
-		return row, false, errNodeUnavailable("cannot reach node " + record.Name + ": " + boundedFleetError(err))
-	case errors.As(err, &statusErr) && statusErr.Lease != nil:
-		s.forgetPendingLease(ctx, row.ID)
-		return row, false, createRejection(statusErr, req.GPUCount, record.Name)
-	case errors.As(err, &statusErr) && statusErr.Status >= 400 && statusErr.Status < 500:
-		s.forgetPendingLease(ctx, row.ID)
-		return row, false, errNodeUnavailable("node " + record.Name + " refused the lease: " + statusErr.Message)
+	case row.RequestHash != hash:
+		errKeyReused(row.ID).write(w)
+	case row.State != history.LeasePending:
+		writeJSON(w, http.StatusOK, s.leaseView(row, s.nodeNameFor(row.Node)))
 	default:
-		return row, true, nil
+		record, apiErr := s.leaseNodeRecord(row.Node)
+		if apiErr != nil {
+			apiErr.write(w)
+			return
+		}
+		s.writeLeaseConfirmation(w, s.confirmLease(ctx, record, row.ID, req), record.Name, http.StatusOK)
 	}
+}
+
+func (s *Server) writeLeaseConfirmation(w http.ResponseWriter, outcome leaseConfirmation, nodeName string, confirmed int) {
+	switch {
+	case outcome.err != nil:
+		outcome.err.write(w)
+	case outcome.pending:
+		writeJSON(w, http.StatusAccepted, s.leaseView(outcome.row, nodeName))
+	default:
+		writeJSON(w, confirmed, s.leaseView(outcome.row, nodeName))
+	}
+}
+
+// leaseConfirmation is what one node create made of a pending row: the row,
+// still pending when the outcome is unknown, or the error to answer.
+type leaseConfirmation struct {
+	row     history.LeaseRow
+	pending bool
+	err     *leaseAPIError
+}
+
+// leaseCreateFlights runs at most one node create per lease ID. A request that
+// arrives while one runs waits for it and shares its outcome, so two attempts
+// for one row never reach the node at once.
+type leaseCreateFlights struct {
+	mu      sync.Mutex
+	running map[string]*leaseCreateFlight
+}
+
+type leaseCreateFlight struct {
+	done    chan struct{}
+	outcome leaseConfirmation
+}
+
+func (f *leaseCreateFlights) do(id string, confirm func() leaseConfirmation) leaseConfirmation {
+	f.mu.Lock()
+	if flight, ok := f.running[id]; ok {
+		f.mu.Unlock()
+		<-flight.done
+		return flight.outcome
+	}
+	if f.running == nil {
+		f.running = make(map[string]*leaseCreateFlight)
+	}
+	flight := &leaseCreateFlight{done: make(chan struct{}), outcome: leaseConfirmation{err: errInternal("the lease create stopped unexpectedly")}}
+	f.running[id] = flight
+	f.mu.Unlock()
+	defer func() {
+		f.mu.Lock()
+		delete(f.running, id)
+		f.mu.Unlock()
+		close(flight.done)
+	}()
+	flight.outcome = confirm()
+	return flight.outcome
+}
+
+// confirmLease asks the node for a pending lease under the gateway's lease ID.
+// The node deduplicates on that ID, so asking again for a pending row is safe.
+// The row records that a create was sent before the first one goes out, and
+// only a row no create ever reached may be dropped for want of an answer.
+//
+//	node answered                            the row follows the node's lease
+//	node refused, a 4xx with a lease code    the row is deleted so the key can be tried again
+//	never sent before, and never arrived     the row is deleted, nothing could have happened
+//	anything else                            the row stays pending; the caller repeats the call
+func (s *Server) confirmLease(ctx context.Context, record ServerRecord, id string, req createLeaseRequest) leaseConfirmation {
+	return s.leaseCreates.do(id, func() leaseConfirmation {
+		row, sentBefore, err := s.markLeaseCreateSent(ctx, id)
+		if err != nil {
+			return leaseConfirmation{err: errInternal(err.Error())}
+		}
+		if row.State != history.LeasePending {
+			return leaseConfirmation{row: row}
+		}
+		args := protocol.LeaseCreateArgs{
+			LeaseID: row.ID, Holder: row.Account, GPUCount: row.GPUCount, GPUModel: row.GPUModel, TTLSeconds: req.TTLSeconds, Purpose: row.Purpose,
+		}
+		for _, workload := range req.Workloads {
+			args.Workloads = append(args.Workloads, protocol.LeaseWorkloadSpec{Runtime: workload.Runtime, Container: workload.Container})
+		}
+		nodeLease, err := s.Client.CreateLease(ctx, record, args)
+		if err == nil {
+			updated, updateErr := s.applyNodeLeaseToRow(ctx, id, nodeLease)
+			switch {
+			case errors.Is(updateErr, history.ErrLeaseNotFound):
+				// Nothing tracks the node's lease any more, so it must not hold GPUs.
+				_, _ = s.Client.EndLease(ctx, record, protocol.LeaseEndArgs{LeaseID: id, Reason: model.LeaseEndReleased})
+				return leaseConfirmation{err: errInternal("lease " + id + " vanished while its node created it")}
+			case updateErr != nil:
+				return leaseConfirmation{row: row, pending: true}
+			}
+			return leaseConfirmation{row: updated, pending: updated.State == history.LeasePending}
+		}
+		var statusErr *NodeStatusError
+		switch {
+		case errors.As(err, &statusErr) && statusErr.Lease != nil && statusErr.Status >= 400 && statusErr.Status < 500:
+			s.forgetPendingLease(ctx, id)
+			return leaseConfirmation{err: createRejection(statusErr, row.GPUCount, record.Name)}
+		case !sentBefore && NodeNotReached(err):
+			s.forgetPendingLease(ctx, id)
+			return leaseConfirmation{err: errNodeUnavailable("cannot reach node " + record.Name + ": " + boundedFleetError(err))}
+		default:
+			return leaseConfirmation{row: row, pending: true}
+		}
+	})
+}
+
+// markLeaseCreateSent records, before a create goes to the node, that one
+// went, and reports whether one went before.
+func (s *Server) markLeaseCreateSent(ctx context.Context, id string) (row history.LeaseRow, sentBefore bool, err error) {
+	dbCtx, cancel := context.WithTimeout(ctx, leaseDBTimeout)
+	defer cancel()
+	row, err = s.History.UpdateLease(dbCtx, id, func(stored *history.LeaseRow) error {
+		sentBefore = stored.CreateSent
+		if stored.State != history.LeasePending || stored.CreateSent {
+			return history.ErrLeaseUnchanged
+		}
+		stored.CreateSent = true
+		return nil
+	})
+	return row, sentBefore, err
 }
 
 func createRejection(statusErr *NodeStatusError, requested int, nodeName string) *leaseAPIError {
