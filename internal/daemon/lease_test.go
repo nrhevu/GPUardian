@@ -986,6 +986,41 @@ func TestLeaseEmitsReservationTelemetry(t *testing.T) {
 	}
 }
 
+func TestLeaseWorkloadTelemetryKeepsItsGroupAfterRestart(t *testing.T) {
+	node := newLeaseNode(t, false)
+	dir := t.TempDir()
+	var err error
+	node.Telemetry, err = telemetry.Open(filepath.Join(dir, "node.id"), filepath.Join(dir, "outbox"), "boot-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Telemetry.Close()
+	lease := node.create(t, "lse_a", 2, "inx-1")
+	node.bootstrapTelemetry()
+	page, err := node.Telemetry.Page("", telemetry.MaxPageLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var upserts []telemetry.AuthorizationUpsert
+	for _, event := range page.Events {
+		if event.Type == telemetry.EventAuthorizationUpsert {
+			var upsert telemetry.AuthorizationUpsert
+			if err := json.Unmarshal(event.Payload, &upsert); err != nil {
+				t.Fatal(err)
+			}
+			upserts = append(upserts, upsert)
+		}
+	}
+	if len(upserts) != 2 {
+		t.Fatalf("authorization upserts = %d, want one at creation and one at bootstrap", len(upserts))
+	}
+	for _, upsert := range upserts {
+		if upsert.GroupID != lease.GroupID || !slices.Equal(upsert.GroupIDs, []string{lease.GroupID}) {
+			t.Fatalf("authorization upsert group = %q %v, want the lease group %s", upsert.GroupID, upsert.GroupIDs, lease.GroupID)
+		}
+	}
+}
+
 func TestNodeHTTPLeases(t *testing.T) {
 	node := newLeaseNode(t, false)
 	key, err := node.Store.ReadOrCreateRootKey()

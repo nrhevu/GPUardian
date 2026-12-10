@@ -137,7 +137,13 @@ func authorizationViewEvent(authorization model.AuthorizationView, reservations 
 		if reservation.GroupID == "" || !strings.EqualFold(strings.TrimSpace(reservation.Holder), strings.TrimSpace(authorization.Holder)) {
 			continue
 		}
-		if authorization.TokenMode == model.TokenModeReserved && reservation.GroupID != authorization.TokenID {
+		// A lease has no token, so its authorizations find their group by
+		// lease ID.
+		if authorization.LeaseID != "" {
+			if reservation.LeaseID != authorization.LeaseID {
+				continue
+			}
+		} else if authorization.TokenMode == model.TokenModeReserved && reservation.GroupID != authorization.TokenID {
 			continue
 		}
 		addString(&groupIDs, reservation.GroupID)
