@@ -247,6 +247,11 @@ func (s *Server) createLease(ctx context.Context, args protocol.LeaseCreateArgs)
 	for _, workload := range workloads {
 		authorizations = append(authorizations, workload.authorization(record, now))
 	}
+	// A caller that gave up while this create waited for the lock may have
+	// moved on, so the lease is not made for it.
+	if err := ctx.Err(); err != nil {
+		return model.NodeLease{}, false, err
+	}
 	if err := s.Store.CreateLease(record, reservations, authorizations); err != nil {
 		return model.NodeLease{}, false, err
 	}

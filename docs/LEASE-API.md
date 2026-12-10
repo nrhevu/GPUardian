@@ -82,7 +82,7 @@ and end a lease on a node that has left `allowed_nodes`. See
 | `active` | The node holds the GPUs for this lease | `released`, `expired`, `revoked` |
 | `released` | The caller ended the lease with `DELETE` | none |
 | `expired` | `expires_at` passed without a renewal, or a `pending` lease was never confirmed | none |
-| `revoked` | A GPUardian admin ended the lease, or deleted the service account | none |
+| `revoked` | A GPUardian admin ended the lease, or deleted the service account while the node could be reached | none |
 
 Only `active` holds GPUs. `released`, `expired`, and `revoked` are final, and
 the gateway keeps such leases for 30 days after `ended_at`.
@@ -150,20 +150,26 @@ Among the free GPUs, the daemon picks in this order:
 | `202 Accepted` | The node did not confirm within the gateway's time limit | The lease object, state `pending`. Repeat the same request to learn the outcome |
 
 Two requests with the same `idempotency_key` and the same body never create
-two leases, whether they run one after another or at the same time. A
-replayed request compares all fields of the body, including `workloads`.
+two leases, whether they run one after another or at the same time. The one
+narrow exception is a node create that races the gateway giving up on it; see
+"Known limits" in `LEASE-DESIGN.md`. A replayed request compares all fields of
+the body, including `workloads`.
 
 The gateway looks the key up before it checks the node:
 
 - A replay of a lease that is no longer `pending` is answered `200` from the
   gateway's records, even when the node is unreachable or no longer in
   `allowed_nodes`.
-- A replay of a `pending` lease asks the node again. Identical requests that
-  arrive together share one call to the node.
+- A replay of a `pending` lease asks the node again, even if the node has
+  since left `allowed_nodes`. Identical requests that arrive together share
+  one call to the node.
 - A key is free to use again only after the node refused the request (`409`
   `insufficient_gpus` and the other node refusals), or after a first attempt
-  that could not reach the node (`503 node_unavailable`). After any other
-  failure the lease stays `pending` and the answer is `202`.
+  that the node refused before any lease logic ran or that could not reach the
+  node (`503 node_unavailable`). A `503` on a repeated request, for example
+  because the node was removed from GPUardian, leaves the lease `pending`.
+- After any other failure the lease stays `pending` and the answer is `202`,
+  or `500 internal_error` when the gateway itself fails.
 
 ## Renew a lease
 
@@ -312,10 +318,20 @@ it is the meaning of "holds memory" everywhere on this page.
   It keeps doing so for 24 hours after the end, so a container that restarts
   is stopped again. A new lease that names the same container is not
   affected on its own GPUs.
+- The daemon matches Docker and rootful Podman workloads by container name.
+  For 24 hours after a lease ends, any container with one of its workload
+  names is stopped on any GPU, whoever started it, unless a key authorizes it.
 - A container that someone's key authorizes is handled by that key's rules,
   not by the lease's. Naming it in a lease does not stop it outside the
   lease's GPUs or after the lease ends. On the GPUs of an active lease that
   does not name it, the first rule still stops it.
+- If the node cannot tell whether a key authorizes a container, for example
+  because a Kubernetes lookup fails, the key's rules decide for that pass:
+  the container is still stopped on a reserved or leased GPU, and on a free
+  GPU it is left until a pass that can tell.
+- A node keeps at most 4096 authorizations. When it runs out of room, it
+  drops the workloads of the longest-ended leases first, so their containers
+  are no longer stopped before the 24 hours are up.
 
 ## Service accounts
 
@@ -337,7 +353,9 @@ A service account:
   or history.
 
 Deleting a node from GPUardian removes it from every service account's
-`allowed_nodes`. Deleting a service account revokes its open leases.
+`allowed_nodes`. Deleting a service account revokes its open leases. A lease
+on a node that cannot be reached at that moment ends `expired` at its
+`expires_at` instead, or `create_failed` if it was still `pending`.
 
 To rotate a token, an admin creates a second token for the account, the
 operator puts it in place of the old one, and the admin revokes the old token
