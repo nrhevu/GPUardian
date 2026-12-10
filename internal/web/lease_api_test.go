@@ -304,7 +304,7 @@ func TestQuotaFreesWhenLeaseEnds(t *testing.T) {
 func TestInsufficientGPUsFreesTheKeyAndPassesFieldsThrough(t *testing.T) {
 	f := newLeaseFixture(t)
 	f.node.free = 1
-	next := time.Date(2026, 12, 10, 9, 30, 0, 0, time.UTC)
+	next := time.Date(2026, 12, 10, 9, 30, 0, 500_000_000, time.UTC)
 	f.node.nextFreeAt = &next
 	got := wantStatus(t, f.do(http.MethodPost, "/api/leases", f.createBody("retry", 3)), http.StatusConflict, "insufficient_gpus")
 	if got["requested"] != float64(3) || got["free"] != float64(1) || got["next_free_at"] != "2026-12-10T09:30:00Z" {

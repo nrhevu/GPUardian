@@ -66,7 +66,7 @@ func errLeaseNotFound() *leaseAPIError {
 func errInsufficientGPUs(message string, requested, free int, nextFreeAt *time.Time) *leaseAPIError {
 	var next any
 	if nextFreeAt != nil {
-		next = nextFreeAt.UTC()
+		next = apiTime(*nextFreeAt)
 	}
 	return newLeaseError(http.StatusConflict, "insufficient_gpus", message,
 		map[string]any{"requested": requested, "free": free, "next_free_at": next})
