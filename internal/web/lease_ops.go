@@ -253,7 +253,8 @@ func endedState(reason string) history.LeaseState {
 }
 
 // endRowFromNodeError records that the node says the lease is over, using the
-// state and reason it reported, and returns the row.
+// reason it reported, and returns the row. The node's own state for an ended
+// lease is always "ended", so only end_reason says which final state it is.
 func (s *Server) endRowFromNodeError(ctx context.Context, id string, rejection *protocol.LeaseError) (history.LeaseRow, error) {
 	dbCtx, cancel := context.WithTimeout(ctx, leaseDBTimeout)
 	defer cancel()
@@ -264,7 +265,7 @@ func (s *Server) endRowFromNodeError(ctx context.Context, id string, rejection *
 		}
 		target := history.LeaseExpired
 		if rejection != nil && rejection.Code == protocol.LeaseCodeLeaseEnded {
-			target = endedState(rejection.State)
+			target = endedState(rejection.EndReason)
 		}
 		if row.State == history.LeasePending && target == history.LeaseRevoked {
 			if err := row.MoveTo(history.LeaseActive, now); err != nil {

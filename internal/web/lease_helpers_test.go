@@ -74,6 +74,15 @@ func leaseRejection(status int, rejection protocol.LeaseError) error {
 	return &NodeStatusError{Server: "node-a", Status: status, Message: rejection.Error, Lease: &rejection}
 }
 
+// leaseEndedRejection is the body internal/daemon/lease.go leaseEnded sends:
+// the node's own state, "ended", with the reason in end_reason.
+func leaseEndedRejection(lease *model.NodeLease) error {
+	return leaseRejection(http.StatusGone, protocol.LeaseError{
+		Error: "lease " + lease.LeaseID + " has ended: " + lease.EndReason, Code: protocol.LeaseCodeLeaseEnded,
+		State: model.NodeLeaseEnded, EndReason: lease.EndReason,
+	})
+}
+
 func (f *fakeLeaseNode) CreateLease(_ context.Context, _ ServerRecord, args protocol.LeaseCreateArgs) (model.NodeLease, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -123,9 +132,7 @@ func (f *fakeLeaseNode) RenewLease(_ context.Context, _ ServerRecord, args proto
 		return model.NodeLease{}, leaseRejection(http.StatusNotFound, protocol.LeaseError{Error: "unknown lease", Code: protocol.LeaseCodeLeaseNotFound})
 	}
 	if lease.State == model.NodeLeaseEnded {
-		return model.NodeLease{}, leaseRejection(http.StatusGone, protocol.LeaseError{
-			Error: "lease ended", Code: protocol.LeaseCodeLeaseEnded, State: lease.EndReason, EndReason: lease.EndReason,
-		})
+		return model.NodeLease{}, leaseEndedRejection(lease)
 	}
 	if renewed := f.now.Add(time.Duration(args.TTLSeconds) * time.Second); renewed.After(lease.ExpiresAt) {
 		lease.ExpiresAt = renewed
@@ -182,7 +189,7 @@ func (f *fakeLeaseNode) AddLeaseWorkload(_ context.Context, _ ServerRecord, args
 		return model.LeaseWorkload{}, leaseRejection(http.StatusNotFound, protocol.LeaseError{Error: "unknown lease", Code: protocol.LeaseCodeLeaseNotFound})
 	}
 	if lease.State == model.NodeLeaseEnded {
-		return model.LeaseWorkload{}, leaseRejection(http.StatusGone, protocol.LeaseError{Error: "lease ended", Code: protocol.LeaseCodeLeaseEnded, State: lease.EndReason, EndReason: lease.EndReason})
+		return model.LeaseWorkload{}, leaseEndedRejection(lease)
 	}
 	for _, existing := range lease.Workloads {
 		if existing.Runtime == args.Runtime && existing.Container == args.Container {

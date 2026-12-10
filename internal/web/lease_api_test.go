@@ -588,6 +588,19 @@ func TestAddWorkloadErrors(t *testing.T) {
 	}
 }
 
+func TestAddWorkloadToLeaseTheNodeEndedRecordsItsReason(t *testing.T) {
+	f := newLeaseFixture(t)
+	id := f.createActive("k", 1)
+	f.node.endOnNode(id, model.LeaseEndReleased)
+	got := wantStatus(t, f.do(http.MethodPost, "/api/leases/"+id+"/workloads", `{"runtime":"docker","container":"c"}`), http.StatusGone, "lease_ended")
+	if got["state"] != "released" || got["end_reason"] != "released" {
+		t.Fatalf("body = %v", got)
+	}
+	if row := f.row(id); row.State != "released" || row.EndReason != "released" {
+		t.Fatalf("stored lease = %s (%s)", row.State, row.EndReason)
+	}
+}
+
 func TestAddWorkloadToPendingLease(t *testing.T) {
 	f := newLeaseFixture(t)
 	f.node.createFault = func(protocol.LeaseCreateArgs, *fakeLeaseNode) error { return context.DeadlineExceeded }
