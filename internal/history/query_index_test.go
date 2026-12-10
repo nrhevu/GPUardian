@@ -462,7 +462,7 @@ func TestIndexMigrationUpgradesV9Database(t *testing.T) {
 		}
 	}
 	var version int
-	if err := store.DB().QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&version); err != nil || version != 10 {
+	if err := store.DB().QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&version); err != nil || version != 11 {
 		t.Fatalf("schema version = %d, err = %v", version, err)
 	}
 }

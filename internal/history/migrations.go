@@ -384,3 +384,29 @@ CREATE INDEX IF NOT EXISTS authorization_scopes_session_idx ON authorization_sco
 CREATE INDEX IF NOT EXISTS sessions_open_reservation_idx ON reservation_sessions(server_id,expires_at_ms)
   WHERE kind='reservation' AND provisioning=0 AND revoked_at_ms IS NULL AND finalized_at_ms IS NULL;
 `
+
+const migrationV11 = `
+CREATE TABLE IF NOT EXISTS leases (
+  lease_id TEXT PRIMARY KEY,
+  account TEXT NOT NULL,
+  node TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  request_hash TEXT NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('pending','active','released','expired','revoked')),
+  gpu_count INTEGER NOT NULL CHECK(gpu_count>0),
+  gpu_model TEXT NOT NULL DEFAULT '',
+  gpus TEXT NOT NULL DEFAULT '[]',
+  workloads TEXT NOT NULL DEFAULT '[]',
+  purpose TEXT NOT NULL,
+  ref_url TEXT NOT NULL DEFAULT '',
+  created_at_ms INTEGER NOT NULL,
+  expires_at_ms INTEGER,
+  next_reservation_at_ms INTEGER,
+  ended_at_ms INTEGER,
+  end_reason TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS leases_account_key_idx ON leases(account, idempotency_key);
+CREATE INDEX IF NOT EXISTS leases_account_created_idx ON leases(account, created_at_ms DESC, lease_id DESC);
+CREATE INDEX IF NOT EXISTS leases_open_idx ON leases(node) WHERE state IN ('pending','active');
+CREATE INDEX IF NOT EXISTS leases_ended_idx ON leases(ended_at_ms) WHERE ended_at_ms IS NOT NULL;
+`
