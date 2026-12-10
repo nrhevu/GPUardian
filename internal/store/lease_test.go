@@ -230,17 +230,15 @@ func TestEndLeaseFreesGPUsOnceAndKeepsWorkloadRows(t *testing.T) {
 
 func TestPruneLeases(t *testing.T) {
 	st := testStore(t)
-	idle := addTestLease(t, st, "lse_idle", []int{0}, 10*time.Minute)
-	busy := addTestLease(t, st, "lse_busy", []int{1}, 10*time.Minute)
+	recent := addTestLease(t, st, "lse_recent", []int{0}, 10*time.Minute)
 	old := addTestLease(t, st, "lse_old", []int{2}, 10*time.Minute)
 	live := addTestLease(t, st, "lse_live", []int{3}, 48*time.Hour)
-	for id, at := range map[string]time.Time{"lse_idle": leaseTestNow.Add(time.Hour), "lse_busy": leaseTestNow.Add(time.Hour), "lse_old": leaseTestNow} {
+	for id, at := range map[string]time.Time{"lse_recent": leaseTestNow.Add(time.Hour), "lse_old": leaseTestNow} {
 		if _, _, err := st.EndLease(id, model.LeaseEndExpired, at); err != nil {
 			t.Fatal(err)
 		}
 	}
-	// live's workload is listed as idle, but only an ended workload is removed.
-	if err := st.PruneLeases(leaseTestNow.Add(LeaseRetention), []string{idle.ID, live.ID}); err != nil {
+	if err := st.PruneLeases(leaseTestNow.Add(LeaseRetention)); err != nil {
 		t.Fatal(err)
 	}
 	snapshot, _ := st.Snapshot()
@@ -248,13 +246,13 @@ func TestPruneLeases(t *testing.T) {
 	for _, authorization := range snapshot.Authorizations {
 		rows[authorization.ID] = true
 	}
-	if rows[idle.ID] || !rows[busy.ID] || rows[old.ID] || !rows[live.ID] {
-		t.Fatalf("workload rows kept: idle=%v busy=%v old=%v live=%v", rows[idle.ID], rows[busy.ID], rows[old.ID], rows[live.ID])
+	if !rows[recent.ID] || rows[old.ID] || !rows[live.ID] {
+		t.Fatalf("workload rows kept: recent=%v old=%v live=%v, want an ended workload kept exactly as long as its lease", rows[recent.ID], rows[old.ID], rows[live.ID])
 	}
 	if _, found, _ := st.LeaseState("lse_old"); found {
 		t.Fatal("a lease that ended 24 hours ago is still remembered")
 	}
-	for _, id := range []string{"lse_idle", "lse_busy", "lse_live"} {
+	for _, id := range []string{"lse_recent", "lse_live"} {
 		if _, found, _ := st.LeaseState(id); !found {
 			t.Fatalf("lease %s was forgotten early", id)
 		}

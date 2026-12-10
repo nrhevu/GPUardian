@@ -74,11 +74,7 @@ type Server struct {
 	gpuPlacements        map[string]gpuPlacement
 	// sysfsRoot is where gpuDevices reads PCI device placement. Empty means
 	// /sys; tests point it at a fixture tree.
-	sysfsRoot string
-	// leaseWorkloadIdle counts, per ended lease workload authorization, the
-	// enforcement passes in a row that found no GPU process in it. Guarded by
-	// enforceMu.
-	leaseWorkloadIdle  map[string]int
+	sysfsRoot          string
 	Telemetry          *telemetry.Outbox
 	telemetryWriteMu   sync.Mutex
 	telemetryGapFrom   time.Time
@@ -1880,7 +1876,7 @@ func (s *Server) enforcePass(ctx context.Context, processes []model.GPUProcess, 
 	}
 	_ = s.Store.AppendAudits(enforcementAudits)
 	s.settleLeasesLocked(now)
-	s.pruneLeasesLocked(state, decisions, now)
+	_ = s.Store.PruneLeases(now)
 	cleanupOK := s.cleanupExpiredReservationsState(state)
 	cleanupOK = s.cleanupExpiredAuthorizationsState(state) && cleanupOK
 	s.cleanupFinishedBareAuthorizationsState(state)

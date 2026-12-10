@@ -631,49 +631,118 @@ func leaseWorkloadRows(t *testing.T, server *Server, leaseID string) int {
 	return rows
 }
 
-func TestEndedLeaseWorkloadIsForgottenOnceNoProcessRunsInIt(t *testing.T) {
+func TestEndedLeaseWorkloadIsStoppedUntilTheLeaseIsForgotten(t *testing.T) {
 	node := newLeaseNode(t, false)
-	node.create(t, "lse_a", 1, "inx-1")
-	node.run(10, "inx-1", false, 0)
+	node.create(t, "lse_a", 2, "inx-1")
+	node.run(10, "inx-1", false, 0, 1)
 	if _, err := node.endLease(context.Background(), protocol.LeaseEndArgs{LeaseID: "lse_a", Reason: model.LeaseEndReleased}); err != nil {
 		t.Fatal(err)
 	}
-	for range 5 {
-		node.monitorOnce(context.Background())
-	}
-	if rows := leaseWorkloadRows(t, node.Server, "lse_a"); rows != 1 {
-		t.Fatalf("workload rows = %d while its process still runs, want 1", rows)
-	}
-
-	// The process frees its memory and keeps a context: the daemon keeps watching.
-	node.gpu.processes[0].MemBytes = 0
-	for range 5 {
-		node.monitorOnce(context.Background())
-	}
-	if rows := leaseWorkloadRows(t, node.Server, "lse_a"); rows != 1 {
-		t.Fatalf("workload rows = %d while a process still has a context, want 1", rows)
-	}
-
-	node.gpu.processes = nil
 	node.monitorOnce(context.Background())
-	if rows := leaseWorkloadRows(t, node.Server, "lse_a"); rows != 1 {
-		t.Fatalf("workload rows = %d after one idle pass, want 1 until the idle passes repeat", rows)
+	if !slices.Equal(node.killer.killed, []int{10}) {
+		t.Fatalf("stopped pids %v after the lease ended, want the workload", node.killer.killed)
 	}
-	for range evictionCleanSamples {
+
+	// The container exits, stays away for many passes, and a restart policy
+	// brings it back onto the former lease GPUs.
+	node.gpu.processes = nil
+	for range 2 * evictionCleanSamples {
 		node.monitorOnce(context.Background())
 	}
-	if rows := leaseWorkloadRows(t, node.Server, "lse_a"); rows != 0 {
-		t.Fatalf("workload rows = %d after the container went idle, want 0", rows)
+	node.killer.killed = nil
+	node.run(11, "inx-1", false, 0, 1)
+	node.monitorOnce(context.Background())
+	if !slices.Equal(node.killer.killed, []int{11}) {
+		t.Fatalf("stopped pids %v, want the restarted workload stopped while the ended lease is remembered", node.killer.killed)
 	}
-	// A container that reuses the name later is not stopped by the old lease.
-	node.run(11, "inx-1", false, 6)
+
+	if err := node.Store.PruneLeases(time.Now().Add(store.LeaseRetention + time.Minute)); err != nil {
+		t.Fatal(err)
+	}
 	node.killer.killed = nil
 	node.monitorOnce(context.Background())
 	if len(node.killer.killed) != 0 {
-		t.Fatalf("a later container with the same name was stopped: %v", node.killer.killed)
+		t.Fatalf("stopped pids %v after the lease was forgotten, want none", node.killer.killed)
 	}
-	if lease := node.lease(t, "lse_a"); lease.State != model.NodeLeaseEnded || len(lease.Workloads) != 1 {
-		t.Fatalf("the ended lease is no longer listed with its workload: %+v", lease)
+}
+
+// keyReserve reserves gpus for alice with a key and returns the key's token,
+// so a test can authorize her workload the way `gpuardian allow` does.
+func (n *leaseNode) keyReserve(t *testing.T, gpus ...int) model.Token {
+	t.Helper()
+	rootKey, err := n.Store.ReadOrCreateRootKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	_, token, _, err := n.Store.RegisterScheduledReservationsWithSession(rootKey, "alice", "train", "", gpus, now, now.Add(time.Hour), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return token
+}
+
+func (n *leaseNode) keyAuthorize(t *testing.T, token model.Token, authorization model.Authorization) {
+	t.Helper()
+	authorization.ID, authorization.TokenHash, authorization.TokenMode = store.NewAuthorizationID(), token.Hash, model.TokenModeReserved
+	authorization.Holder, authorization.CreatedAt, authorization.Active = "alice", time.Now().UTC(), true
+	if err := n.Store.AddAuthorization(authorization); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A lease names its containers itself. Naming another tenant's container must
+// not stop it, during the lease or after it.
+func TestLeaseNamingAKeyAuthorizedContainerDoesNotStopIt(t *testing.T) {
+	const reservedGPU, freeGPU = 5, 6
+	for _, ended := range []bool{false, true} {
+		for _, gpu := range []int{reservedGPU, freeGPU} {
+			t.Run(fmt.Sprintf("lease ended %v, gpu %d", ended, gpu), func(t *testing.T) {
+				node := newLeaseNode(t, false)
+				token := node.keyReserve(t, reservedGPU)
+				node.keyAuthorize(t, token, model.Authorization{Mode: model.ModeDocker, ContainerPattern: "alice-train"})
+				node.create(t, "lse_other", 1, "alice-train")
+				if ended {
+					if _, err := node.endLease(context.Background(), protocol.LeaseEndArgs{LeaseID: "lse_other", Reason: model.LeaseEndReleased}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				node.run(10, "alice-train", false, gpu)
+				for range 2 * evictionCleanSamples {
+					node.monitorOnce(context.Background())
+				}
+				if len(node.killer.killed) != 0 {
+					t.Fatalf("stopped pids %v, want alice's key-authorized container left to her key's rules", node.killer.killed)
+				}
+			})
+		}
+	}
+}
+
+type failingDockerNames struct {
+	leaseTestRuntime
+	failID string
+}
+
+func (r failingDockerNames) DockerContainerName(ctx context.Context, id string) (string, error) {
+	if id == r.failID {
+		return "", errors.New("docker daemon unavailable")
+	}
+	return r.leaseTestRuntime.DockerContainerName(ctx, id)
+}
+
+// A lease scope that cannot be resolved for a process must not take the
+// process away from the key-based rules.
+func TestLeaseScopeLookupErrorLeavesKeyRulesInForce(t *testing.T) {
+	node := newLeaseNode(t, false)
+	token := node.keyReserve(t, 5)
+	node.keyAuthorize(t, token, model.Authorization{Mode: model.ModeUser, UID: 4242})
+	node.create(t, "lse_a", 1, "inx-1")
+	node.run(20, "intruder", false, 5)
+	node.Runtime = failingDockerNames{leaseTestRuntime: leaseTestRuntime{dockerNames: node.names}, failID: leaseDockerID("intruder")}
+	node.monitorOnce(context.Background())
+	if !slices.Equal(node.killer.killed, []int{20}) {
+		t.Fatalf("stopped pids %v, want the intruder on alice's reserved gpu stopped", node.killer.killed)
 	}
 }
 
@@ -856,13 +925,13 @@ func TestEndedLeaseIsForgottenAfterRetention(t *testing.T) {
 	if _, err := node.endLease(context.Background(), protocol.LeaseEndArgs{LeaseID: "lse_a", Reason: model.LeaseEndReleased}); err != nil {
 		t.Fatal(err)
 	}
-	if err := node.Store.PruneLeases(time.Now().Add(store.LeaseRetention-time.Minute), nil); err != nil {
+	if err := node.Store.PruneLeases(time.Now().Add(store.LeaseRetention - time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	if lease := node.lease(t, "lse_a"); lease.State != model.NodeLeaseEnded {
 		t.Fatalf("lease shortly before the retention ends = %+v", lease)
 	}
-	if err := node.Store.PruneLeases(time.Now().Add(store.LeaseRetention+time.Minute), nil); err != nil {
+	if err := node.Store.PruneLeases(time.Now().Add(store.LeaseRetention + time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	if list, _ := node.listLeases(context.Background()); len(list.Leases) != 0 {

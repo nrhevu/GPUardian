@@ -292,6 +292,13 @@ it is the meaning of "holds memory" everywhere on this page.
 - A lease workload never claims a GPU and never holds a soft claim.
 - When a lease ends, its workloads' authorizations end with it. The daemon
   stops every process of those workloads that still holds memory on a GPU.
+  It keeps doing so for 24 hours after the end, so a container that restarts
+  is stopped again. A new lease that names the same container is not
+  affected on its own GPUs.
+- A container that someone's key authorizes is handled by that key's rules,
+  not by the lease's. Naming it in a lease does not stop it outside the
+  lease's GPUs or after the lease ends. On the GPUs of an active lease that
+  does not name it, the first rule still stops it.
 
 ## Service accounts
 

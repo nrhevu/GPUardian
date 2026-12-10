@@ -22,12 +22,13 @@ const (
 	leaseEndedWorkload  = "auth_old"
 	leaseRevokedOnLive  = "auth_one_revoked"
 	leaseRevokedOnLiveC = "7777777777777777777777777777777777777777777777777777777777777777"
+	aliceContainer      = "8888888888888888888888888888888888888888888888888888888888888888"
 )
 
 // leaseTestState has lease lse_1 on GPUs 0 and 1 with a Docker workload and a
 // rootful Podman workload, lease lse_2 on GPU 2 with a rootless Podman
 // workload, and the workload of the ended lease lse_0. GPU 3 is free, and GPU
-// 4 is reserved by alice's key, which also allows the container "inx-1".
+// 4 is reserved by alice's key, which allows her container "alice-train".
 func leaseTestState(now time.Time) model.State {
 	leaseReservation := func(leaseID string, gpu int) model.Reservation {
 		return model.Reservation{
@@ -49,7 +50,7 @@ func leaseTestState(now time.Time) model.State {
 	rootless.Mode, rootless.UID, rootless.ContainerID = model.ModePodman, 1000, leaseTwoPodmanID
 	ended := leaseScope(leaseEndedWorkload, "lse_0", false)
 	ended.Mode, ended.ContainerPattern = model.ModeDocker, "inx-old"
-	alice := model.Authorization{ID: "auth_alice", Mode: model.ModeDocker, TokenHash: "alice", TokenMode: model.TokenModeReserved, Holder: "alice", ContainerPattern: "inx-*", Active: true}
+	alice := model.Authorization{ID: "auth_alice", Mode: model.ModeDocker, TokenHash: "alice", TokenMode: model.TokenModeReserved, Holder: "alice", ContainerPattern: "alice-train", Active: true}
 	return model.State{
 		Tokens: []model.Token{{ID: "tok_alice", Hash: "alice", Name: "alice", Mode: model.TokenModeReserved, ExpiresAt: now.Add(time.Hour)}},
 		Reservations: []model.Reservation{
@@ -58,6 +59,12 @@ func leaseTestState(now time.Time) model.State {
 		},
 		Authorizations: []model.Authorization{docker, rootful, revoked, rootless, ended, alice},
 	}
+}
+
+// leaseNamesAlice makes the lease scope at index name alice's container: index
+// 0 is a workload of the live lease lse_1, index 4 that of the ended lse_0.
+func leaseNamesAlice(index int) func(*model.State) {
+	return func(state *model.State) { state.Authorizations[index].ContainerPattern = "alice-train" }
 }
 
 func leaseTestProcs() map[int]model.ProcInfo {
@@ -70,6 +77,7 @@ func leaseTestProcs() map[int]model.ProcInfo {
 		15: podmanProcess(15, rootlessPodmanCgroup(leaseTwoPodmanID)),
 		16: podmanProcess(16, leaseRootfulCgroup),
 		17: {PID: 17, StartTime: 17, ContainerID: leaseRevokedOnLiveC},
+		18: {PID: 18, StartTime: 18, ContainerID: aliceContainer},
 	}
 }
 
@@ -77,6 +85,7 @@ func leaseTestRuntime() fakeRuntime {
 	return fakeRuntime{
 		names: map[string]string{
 			leaseOneContainer: "inx-1", leaseOldContainer: "inx-old", otherContainer: "trainer", leaseRevokedOnLiveC: "inx-revoked",
+			aliceContainer: "alice-train",
 		},
 		podman: map[string]runtime.PodmanContainer{
 			"0/" + leaseRootfulID: {ID: leaseRootfulID, Name: "inx-rootful", CgroupPath: leaseRootfulCgroup},
@@ -94,45 +103,71 @@ func TestLeaseWorkloadEnforcement(t *testing.T) {
 		dryRun    bool
 		wantKill  []int
 		wantAllow []int
-		wantIdle  []string
 		// wantStopDecision lists PIDs that must get a kill decision even when
 		// nothing is killed.
 		wantStopDecision []int
 	}{
 		{name: "docker workload on its lease gpus is allowed", processes: []model.GPUProcess{gpuProcess(0, 10), gpuProcess(1, 10)},
-			wantAllow: []int{10, 10}, wantIdle: []string{leaseEndedWorkload, leaseRevokedOnLive}},
+			wantAllow: []int{10, 10}},
 		{name: "rootless podman workload on its lease gpu is allowed", processes: []model.GPUProcess{gpuProcess(2, 15)},
-			wantAllow: []int{15}, wantIdle: []string{leaseEndedWorkload, leaseRevokedOnLive}},
+			wantAllow: []int{15}},
 		{name: "rootful podman workload on its lease gpu is allowed", processes: []model.GPUProcess{gpuProcess(1, 16)},
-			wantAllow: []int{16}, wantIdle: []string{leaseEndedWorkload, leaseRevokedOnLive}},
+			wantAllow: []int{16}},
 		{name: "workload on a free gpu is stopped and claims nothing", processes: []model.GPUProcess{gpuProcess(3, 10)},
-			wantKill: []int{10}, wantIdle: []string{leaseEndedWorkload, leaseRevokedOnLive}},
+			wantKill: []int{10}},
 		{name: "workload on another lease's gpu is stopped", processes: []model.GPUProcess{gpuProcess(2, 10)},
-			wantKill: []int{10}, wantIdle: []string{leaseEndedWorkload, leaseRevokedOnLive}},
-		{name: "workload on a gpu that a key reserved is stopped even though the key allows its name", processes: []model.GPUProcess{gpuProcess(4, 10)},
-			wantKill: []int{10}, wantIdle: []string{leaseEndedWorkload, leaseRevokedOnLive}},
+			wantKill: []int{10}},
+		{name: "workload on a gpu that a key reserved is stopped", processes: []model.GPUProcess{gpuProcess(4, 10)},
+			wantKill: []int{10}},
 		{name: "workload on a lease gpu and a free gpu is stopped once and not allowed", processes: []model.GPUProcess{gpuProcess(0, 10), gpuProcess(3, 10)},
-			wantKill: []int{10}, wantIdle: []string{leaseEndedWorkload, leaseRevokedOnLive}},
+			wantKill: []int{10}},
 		{name: "workload with only a context on a free gpu stays allowed", processes: []model.GPUProcess{gpuProcess(0, 10), noMemory(3, 10)},
-			wantAllow: []int{10}, wantIdle: []string{leaseEndedWorkload, leaseRevokedOnLive}},
+			wantAllow: []int{10}},
 		{name: "unrelated process on a lease gpu is stopped", processes: []model.GPUProcess{gpuProcess(0, 13), gpuProcess(1, 12)},
-			wantKill: []int{12, 13}, wantIdle: []string{leaseEndedWorkload, leaseRevokedOnLive}},
+			wantKill: []int{12, 13}},
 		{name: "ended lease workload holding memory is stopped on any gpu", processes: []model.GPUProcess{gpuProcess(3, 11)},
-			wantKill: []int{11}, wantIdle: []string{leaseRevokedOnLive}},
+			wantKill: []int{11}},
 		{name: "ended lease workload on its former gpu, now leased again, is stopped", processes: []model.GPUProcess{gpuProcess(0, 11)},
-			wantKill: []int{11}, wantIdle: []string{leaseRevokedOnLive}},
-		{name: "ended lease workload with a zero-byte context is left alone and not idle", processes: []model.GPUProcess{noMemory(3, 11)},
-			wantIdle: []string{leaseRevokedOnLive}},
+			wantKill: []int{11}},
+		{name: "ended lease workload with a zero-byte context is left alone", processes: []model.GPUProcess{noMemory(3, 11)}},
 		{name: "revoked workload of a live lease is stopped on the lease gpu", processes: []model.GPUProcess{gpuProcess(0, 17)},
-			wantKill: []int{17}, wantIdle: []string{leaseEndedWorkload}},
+			wantKill: []int{17}},
 		{name: "dry-run reports the processes and stops nothing", processes: []model.GPUProcess{gpuProcess(3, 11), gpuProcess(3, 10), gpuProcess(0, 13)},
-			dryRun: true, wantStopDecision: []int{10, 11, 13}, wantIdle: []string{leaseRevokedOnLive}},
+			dryRun: true, wantStopDecision: []int{10, 11, 13}},
 		{name: "bypassed ended workload is not stopped", processes: []model.GPUProcess{gpuProcess(3, 11)},
 			mutate: func(state *model.State) {
 				state.Bypasses = []model.BypassRule{{ID: "bp_1", Type: model.BypassPID, PID: 11, StartTime: 11, BootID: "boot", ExpiresAt: now.Add(time.Hour)}}
 			},
-			wantAllow: []int{11}, wantIdle: []string{leaseRevokedOnLive}},
-		{name: "container that cannot be resolved is neither stopped nor counted as idle", processes: []model.GPUProcess{gpuProcess(0, 14)}},
+			wantAllow: []int{11}},
+		{name: "container that cannot be resolved is not stopped on a lease gpu", processes: []model.GPUProcess{gpuProcess(0, 14)}},
+		{name: "live lease workload stays allowed on its gpus when an ended lease used the same name", processes: []model.GPUProcess{gpuProcess(0, 10), gpuProcess(1, 10)},
+			mutate:    func(state *model.State) { state.Authorizations[4].ContainerPattern = "inx-1" },
+			wantAllow: []int{10, 10}},
+		{name: "key-authorized container that a live lease names stays on its owner's reserved gpu", processes: []model.GPUProcess{gpuProcess(4, 18)},
+			mutate: leaseNamesAlice(0), wantAllow: []int{18}},
+		{name: "key-authorized container that a live lease names is not stopped on a free gpu", processes: []model.GPUProcess{gpuProcess(3, 18)},
+			mutate: leaseNamesAlice(0)},
+		{name: "key-authorized container that a live lease names is allowed on that lease's gpu and on its owner's", processes: []model.GPUProcess{gpuProcess(0, 18), gpuProcess(4, 18)},
+			mutate: leaseNamesAlice(0), wantAllow: []int{18, 18}},
+		{name: "key-authorized container that a live lease names is stopped on another lease's gpu", processes: []model.GPUProcess{gpuProcess(2, 18)},
+			mutate: leaseNamesAlice(0), wantKill: []int{18}},
+		{name: "key-authorized container that an ended lease names stays on its owner's reserved gpu", processes: []model.GPUProcess{gpuProcess(4, 18)},
+			mutate: leaseNamesAlice(4), wantAllow: []int{18}},
+		{name: "key-authorized container that an ended lease names is not stopped on a free gpu", processes: []model.GPUProcess{gpuProcess(3, 18)},
+			mutate: leaseNamesAlice(4)},
+		{name: "key-authorized container that an ended lease names is stopped on a lease gpu", processes: []model.GPUProcess{gpuProcess(0, 18)},
+			mutate: leaseNamesAlice(4), wantKill: []int{18}},
+		{name: "container that a lease names is stopped once its owner's key is revoked", processes: []model.GPUProcess{gpuProcess(3, 18)},
+			mutate: func(state *model.State) {
+				leaseNamesAlice(4)(state)
+				state.Tokens[0].Revoked = true
+			},
+			wantKill: []int{18}},
+		{name: "container that cannot be resolved is still stopped on a gpu that a key reserved", processes: []model.GPUProcess{gpuProcess(4, 14)},
+			mutate: func(state *model.State) {
+				state.Authorizations[5].ContainerPattern, state.Authorizations[5].ContainerID = "", aliceContainer
+			},
+			wantKill: []int{14}},
 		{name: "expired lease no longer covers its gpu", processes: []model.GPUProcess{gpuProcess(0, 10)},
 			mutate: func(state *model.State) {
 				for i := range state.Reservations {
@@ -141,7 +176,7 @@ func TestLeaseWorkloadEnforcement(t *testing.T) {
 					}
 				}
 			},
-			wantKill: []int{10}, wantIdle: []string{leaseEndedWorkload, leaseRevokedOnLive}},
+			wantKill: []int{10}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -160,22 +195,18 @@ func TestLeaseWorkloadEnforcement(t *testing.T) {
 				t.Fatalf("killed = %v, want %v; decisions = %+v", killer.killed, test.wantKill, decisions)
 			}
 			var allowed, stopDecisions []int
-			var idle []string
 			for _, decision := range decisions {
 				switch decision.Action {
 				case "allow":
 					allowed = append(allowed, decision.Process.PID)
 				case "kill":
 					stopDecisions = append(stopDecisions, decision.Process.PID)
-				case ActionLeaseWorkloadIdle:
-					idle = append(idle, decision.AuthID)
 				case "claim":
 					t.Fatalf("a claim was made: %+v", decision)
 				}
 			}
 			slices.Sort(allowed)
 			slices.Sort(stopDecisions)
-			slices.Sort(idle)
 			if !slices.Equal(allowed, test.wantAllow) {
 				t.Fatalf("allowed = %v, want %v; decisions = %+v", allowed, test.wantAllow, decisions)
 			}
@@ -185,9 +216,6 @@ func TestLeaseWorkloadEnforcement(t *testing.T) {
 			}
 			if !slices.Equal(stopDecisions, wantStop) {
 				t.Fatalf("kill decisions = %v, want %v", stopDecisions, wantStop)
-			}
-			if !slices.Equal(idle, test.wantIdle) {
-				t.Fatalf("idle workloads = %v, want %v", idle, test.wantIdle)
 			}
 		})
 	}
@@ -201,6 +229,7 @@ func TestStaleKeyScopeDoesNotEvictLiveLeaseWorkload(t *testing.T) {
 	state.Tokens[0].Mode = model.TokenModeClaimed
 	state.Tokens[0].ExpiresAt = now.Add(-time.Minute)
 	state.Reservations = state.Reservations[:3]
+	state.Authorizations[5].ContainerPattern = "inx-*"
 	tests := []struct {
 		name     string
 		gpu      int

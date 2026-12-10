@@ -289,7 +289,7 @@ func (a Authorizer) enforce(ctx context.Context, state model.State, processes []
 			decisions = append(decisions, Decision{Process: gpuProcess, Action: "skip", Reason: "no gpu resource usage"})
 			continue
 		}
-		if leaseDecided[gpuProcess.PID] {
+		if leaseDecided[leaseDecision{gpuProcess.PID, gpuProcess.GPU}] {
 			continue
 		}
 		if a.Proc == nil {

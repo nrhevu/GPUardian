@@ -63,8 +63,13 @@ it gates `reservation_external_session_id` today.
   64-per-key limit, and ends when the lease group ends.
 - **Stop on end.** When a lease group is revoked or expires, the daemon keeps
   the ended scoped authorizations as tombstones. On each pass it stops any
-  process that matches a tombstone and holds memory on a GPU. It drops a
-  tombstone after three passes in a row in which no process matches it.
+  process that matches a tombstone and holds memory on a GPU. It keeps a
+  tombstone for as long as it keeps the ended lease, 24 hours, so a
+  container that a restart policy brings back is stopped again. Two things
+  outrank a tombstone. A process that matches a workload of an active lease
+  is allowed on that lease's GPUs, so a new lease can reuse a container
+  name. A process that some key authorizes is handled by the key-based
+  rules, so a lease that names another tenant's container cannot stop it.
 - **Name.** The code already has a legacy `model.Lease` with its own
   `leases` snapshot field and "legacy lease" errors. New daemon code uses a
   `LeaseID` field on the existing reservation and authorization records and

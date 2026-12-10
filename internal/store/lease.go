@@ -96,8 +96,8 @@ func LeaseTokenHash(leaseID string) string {
 }
 
 // LeaseWorkloadEnded reports whether a lease-scoped authorization no longer
-// authorizes anything. The daemon keeps such a row until no process matches
-// it, so it can stop the workload's GPU processes.
+// authorizes anything. The daemon keeps such a row for as long as it remembers
+// the lease, so it can stop the workload's GPU processes.
 func LeaseWorkloadEnded(authorization model.Authorization) bool {
 	return authorization.LeaseID != "" && (!authorization.Active || authorization.Revoked)
 }
@@ -386,18 +386,16 @@ func (s *Store) EndLease(id, reason string, at time.Time) (LeaseState, bool, err
 	return before, true, nil
 }
 
-// PruneLeases forgets leases that ended more than LeaseRetention ago, and
-// removes ended workload authorizations that are listed in idleWorkloads or
-// whose lease is forgotten. It also removes lease-tagged rows without a lease.
-func (s *Store) PruneLeases(now time.Time, idleWorkloads []string) error {
+// PruneLeases forgets leases that ended more than LeaseRetention ago, together
+// with their ended workload authorizations. Until then those authorizations
+// stay, whether or not a process matches them, so a container that restarts
+// after its lease ended is stopped again. It also removes lease-tagged rows
+// without a lease.
+func (s *Store) PruneLeases(now time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.loadLocked(); err != nil {
 		return err
-	}
-	idle := make(map[string]bool, len(idleWorkloads))
-	for _, id := range idleWorkloads {
-		idle[id] = true
 	}
 	changed := false
 	known := make(map[string]bool, len(s.leases))
@@ -422,7 +420,7 @@ func (s *Store) PruneLeases(now time.Time, idleWorkloads []string) error {
 	s.state.Reservations = reservations
 	authorizations := s.state.Authorizations[:0]
 	for _, authorization := range s.state.Authorizations {
-		if authorization.LeaseID != "" && (!known[authorization.LeaseID] || (LeaseWorkloadEnded(authorization) && idle[authorization.ID])) {
+		if authorization.LeaseID != "" && !known[authorization.LeaseID] {
 			changed = true
 			continue
 		}

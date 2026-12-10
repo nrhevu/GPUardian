@@ -7,22 +7,18 @@ import (
 	"time"
 
 	"gpuardian/internal/model"
-	"gpuardian/internal/proc"
 )
-
-// ActionLeaseWorkloadIdle is the Decision action that reports an ended lease
-// workload authorization, named by AuthID, that no sampled GPU process
-// matches. The daemon drops the authorization after repeated idle passes.
-const ActionLeaseWorkloadIdle = "lease_workload_idle"
 
 // leaseScopes holds the authorizations that belong to GPU leases. They follow
 // their own rule, apart from key-based authorizations: a live scope allows its
 // container only on the GPUs its lease holds now, and a container that matches
-// any lease scope may hold GPU memory nowhere else.
+// any lease scope may hold GPU memory nowhere else, unless a key authorizes it.
 type leaseScopes struct {
 	live []model.Authorization
 	// ended are the scopes of leases that ended, or workloads that were
-	// revoked. They allow nothing and mark processes to stop.
+	// revoked. They allow nothing and mark processes to stop. The daemon
+	// keeps them for as long as it remembers the lease, so a container that
+	// restarts after the end is stopped again.
 	ended []model.Authorization
 	// gpus maps a lease ID to the GPUs its reservations hold now.
 	gpus map[string]map[int]bool
@@ -112,22 +108,32 @@ func (a Authorizer) leaseCovers(ctx context.Context, scopes leaseScopes, info mo
 	return false, err
 }
 
-// enforceLeaseWorkloads decides every sampled process that runs in a lease
-// workload, and returns the PIDs it decided so the key-based rules leave them
-// alone. A lease workload process is allowed while every GPU it holds memory
-// on belongs to a live lease that authorizes it. Otherwise it is stopped,
-// whatever the state of the GPU: this keeps two leases apart and stops the
-// workloads of an ended lease. A process is decided as a whole, never per GPU,
-// so a pass cannot both allow and stop it.
-func (a Authorizer) enforceLeaseWorkloads(ctx context.Context, state model.State, scopes leaseScopes, processes []model.GPUProcess, decisions *[]Decision, targeted map[int]bool, now time.Time) (map[int]bool, error) {
-	decided := make(map[int]bool)
+// leaseDecision names one GPU row of a process that the lease rules decided.
+type leaseDecision struct {
+	pid, gpu int
+}
+
+// enforceLeaseWorkloads decides the sampled processes that run in a lease
+// workload, and returns the GPU rows it decided so the key-based rules leave
+// them alone. A lease workload process is allowed while every GPU it holds
+// memory on belongs to a live lease that authorizes it. Otherwise it is
+// stopped, whatever the state of the GPU: this keeps two leases apart and
+// stops the workloads of an ended lease.
+//
+// A lease names its containers itself, so a name alone must not let it stop
+// another tenant's container. A process that an active key authorization
+// matches is therefore never stopped here: its rows outside the lease are left
+// to the key-based rules, which decide them as if no lease named the process.
+// On the GPUs of another active lease those rules still stop it.
+func (a Authorizer) enforceLeaseWorkloads(ctx context.Context, state model.State, scopes leaseScopes, processes []model.GPUProcess, decisions *[]Decision, targeted map[int]bool, now time.Time) (map[leaseDecision]bool, error) {
+	decided := make(map[leaseDecision]bool)
 	if scopes.empty() || a.Proc == nil {
 		return decided, nil
 	}
 	var pids []int
 	rowsByPID := make(map[int][]model.GPUProcess)
 	for _, row := range processes {
-		if row.PID <= 0 {
+		if row.PID <= 0 || !usesGPUResources(row) {
 			continue
 		}
 		if _, seen := rowsByPID[row.PID]; !seen {
@@ -135,54 +141,33 @@ func (a Authorizer) enforceLeaseWorkloads(ctx context.Context, state model.State
 		}
 		rowsByPID[row.PID] = append(rowsByPID[row.PID], row)
 	}
-	// present lists the ended scopes that a sampled process runs in, with or
-	// without GPU memory. uncertain means a process could not be inspected, so
-	// no ended scope can be called idle from this sample.
-	present := make(map[string]bool)
-	uncertain := false
+	leased := make(map[int]bool)
+	for _, gpus := range scopes.gpus {
+		for gpu := range gpus {
+			leased[gpu] = true
+		}
+	}
 	var enforcementErrors []error
 	for _, pid := range pids {
 		if err := ctx.Err(); err != nil {
-			uncertain = true
 			enforcementErrors = append(enforcementErrors, err)
 			break
 		}
 		info, err := a.Proc.Info(pid)
-		if err != nil {
-			if !proc.IsNotExist(err) {
-				uncertain = true
-			}
+		if err != nil || BypassMatch(state.Bypasses, info, now, a.BootID) {
 			continue
 		}
 		live, ended, resolveErr := a.matchLeaseScopes(ctx, scopes, info)
 		if resolveErr != nil {
-			uncertain = true
 			enforcementErrors = append(enforcementErrors, resolveErr)
 		}
-		for _, scope := range ended {
-			present[scope.ID] = true
-		}
-		var holding []model.GPUProcess
-		for _, row := range rowsByPID[pid] {
-			if usesGPUResources(row) {
-				holding = append(holding, row)
-			}
-		}
-		if len(holding) == 0 || BypassMatch(state.Bypasses, info, now, a.BootID) {
-			continue
-		}
-		if len(live)+len(ended) == 0 && resolveErr == nil {
-			continue
-		}
-		decided[pid] = true
+		holding := rowsByPID[pid]
 		var allowed []Decision
-		var outside *model.GPUProcess
-		for i, row := range holding {
+		var outside []model.GPUProcess
+		for _, row := range holding {
 			scope, ok := scopes.covering(live, row.GPU)
 			if !ok {
-				if outside == nil {
-					outside = &holding[i]
-				}
+				outside = append(outside, row)
 				continue
 			}
 			allowed = append(allowed, Decision{
@@ -190,33 +175,55 @@ func (a Authorizer) enforceLeaseWorkloads(ctx context.Context, state model.State
 				LeaseID: scope.LeaseID, AuthID: scope.ID, Holder: scope.Holder, TokenHash: scope.TokenHash,
 			})
 		}
-		if outside == nil {
+		// keyRules means the key-based rules decide the rows outside a
+		// covering lease: no lease names the process, or a key authorizes it.
+		keyRules := len(live)+len(ended) == 0
+		if !keyRules && len(outside) > 0 {
+			var keyErr error
+			if _, keyRules, keyErr = a.matchAnyAuthorization(ctx, state, outside[0].GPU, info, nil, "", now); keyErr != nil {
+				resolveErr = keyErr
+				enforcementErrors = append(enforcementErrors, keyErr)
+			}
+		}
+		skip := func(row model.GPUProcess) {
+			decided[leaseDecision{pid, row.GPU}] = true
+			*decisions = append(*decisions, Decision{Process: row, Info: info, Action: "skip", Reason: "authorization resolution unavailable"})
+		}
+		if keyRules || len(outside) == 0 {
+			for _, decision := range allowed {
+				decided[leaseDecision{pid, decision.Process.GPU}] = true
+			}
 			*decisions = append(*decisions, allowed...)
+			// On a lease GPU the key-based rules stop the process, and an
+			// unresolved scope might be the one that allows it there, so
+			// those rows wait for a pass that resolves.
+			for _, row := range outside {
+				if resolveErr != nil && leased[row.GPU] {
+					skip(row)
+				}
+			}
 			continue
 		}
+		for _, row := range holding {
+			decided[leaseDecision{pid, row.GPU}] = true
+		}
 		if resolveErr != nil {
-			// An unresolved scope might be the one that covers this GPU.
-			*decisions = append(*decisions, Decision{Process: *outside, Info: info, Action: "skip", Reason: "authorization resolution unavailable"})
+			// An unresolved scope might cover this GPU, or an unresolved key
+			// authorization might match the process.
+			skip(outside[0])
 			continue
 		}
 		var scope model.Authorization
 		var reason string
 		if len(live) > 0 {
 			scope = live[0]
-			reason = fmt.Sprintf("lease workload outside its lease on gpu=%d pid=%d; lease %s of %s does not hold this gpu", outside.GPU, pid, scope.LeaseID, scope.Holder)
+			reason = fmt.Sprintf("lease workload outside its lease on gpu=%d pid=%d; lease %s of %s does not hold this gpu", outside[0].GPU, pid, scope.LeaseID, scope.Holder)
 		} else {
 			scope = ended[0]
-			reason = fmt.Sprintf("workload of ended lease still holds memory on gpu=%d pid=%d; lease %s of %s has ended", outside.GPU, pid, scope.LeaseID, scope.Holder)
+			reason = fmt.Sprintf("workload of ended lease still holds memory on gpu=%d pid=%d; lease %s of %s has ended", outside[0].GPU, pid, scope.LeaseID, scope.Holder)
 		}
-		if err := a.killOnce(decisions, targeted, processView{Process: *outside, Info: info}, reason, scope.LeaseID, scope.ID, scope.Holder, scope.TokenHash, now); err != nil {
+		if err := a.killOnce(decisions, targeted, processView{Process: outside[0], Info: info}, reason, scope.LeaseID, scope.ID, scope.Holder, scope.TokenHash, now); err != nil {
 			enforcementErrors = append(enforcementErrors, err)
-		}
-	}
-	if !uncertain {
-		for _, scope := range scopes.ended {
-			if !present[scope.ID] {
-				*decisions = append(*decisions, Decision{Action: ActionLeaseWorkloadIdle, Reason: "no gpu process runs in the ended lease workload", LeaseID: scope.LeaseID, AuthID: scope.ID, Holder: scope.Holder})
-			}
 		}
 	}
 	return decided, errors.Join(enforcementErrors...)

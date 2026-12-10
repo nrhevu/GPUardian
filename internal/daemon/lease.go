@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"gpuardian/internal/enforce"
 	"gpuardian/internal/model"
 	"gpuardian/internal/protocol"
 	"gpuardian/internal/runtime"
@@ -592,45 +591,6 @@ func (s *Server) endLeaseLocked(id, reason string, now time.Time) error {
 		Message: fmt.Sprintf("gpu lease on gpus %v ended: %s", before.GPUs(), reason),
 	})
 	return nil
-}
-
-// pruneLeasesLocked drops the workload authorizations of ended leases once no
-// GPU process has run in them for evictionCleanSamples passes in a row, and
-// forgets leases that ended more than store.LeaseRetention ago. state and
-// decisions are those of the enforcement pass that just ran. Callers hold
-// enforceMu.
-func (s *Server) pruneLeasesLocked(state model.State, decisions []enforce.Decision, now time.Time) {
-	idle := make(map[string]bool)
-	for _, decision := range decisions {
-		if decision.Action == enforce.ActionLeaseWorkloadIdle {
-			idle[decision.AuthID] = true
-		}
-	}
-	if s.leaseWorkloadIdle == nil {
-		s.leaseWorkloadIdle = make(map[string]int)
-	}
-	ended := make(map[string]bool)
-	var drop []string
-	for _, authorization := range state.Authorizations {
-		if !store.LeaseWorkloadEnded(authorization) {
-			continue
-		}
-		ended[authorization.ID] = true
-		if !idle[authorization.ID] {
-			s.leaseWorkloadIdle[authorization.ID] = 0
-			continue
-		}
-		s.leaseWorkloadIdle[authorization.ID]++
-		if s.leaseWorkloadIdle[authorization.ID] >= evictionCleanSamples {
-			drop = append(drop, authorization.ID)
-		}
-	}
-	for id := range s.leaseWorkloadIdle {
-		if !ended[id] {
-			delete(s.leaseWorkloadIdle, id)
-		}
-	}
-	_ = s.Store.PruneLeases(now, drop)
 }
 
 // nodeLeaseView describes a lease on the wire. An ended lease reports the GPUs,
