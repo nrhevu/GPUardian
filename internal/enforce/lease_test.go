@@ -257,3 +257,33 @@ func TestStaleKeyScopeDoesNotEvictLiveLeaseWorkload(t *testing.T) {
 		})
 	}
 }
+
+// A key authorization of an unrelated holder whose lookup fails must not
+// spare a lease-named process. The key-based rules still stop it on a leased
+// or key-reserved GPU. On a free GPU it waits for a pass that resolves, since
+// the failed authorization might be the one that allows it.
+func TestUnrelatedKeyLookupErrorLeavesLeaseWorkloadToKeyRules(t *testing.T) {
+	now := time.Date(2026, 12, 10, 8, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		proc model.GPUProcess
+		want []int
+	}{
+		{"live lease workload on another lease's gpu", gpuProcess(2, 10), []int{10}},
+		{"live lease workload on alice's reserved gpu", gpuProcess(4, 10), []int{10}},
+		{"ended lease workload on a free gpu", gpuProcess(3, 11), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := leaseTestState(now)
+			state.Tokens = append(state.Tokens, model.Token{ID: "tok_bob", Hash: "bob", Name: "bob", Mode: model.TokenModeClaimed, ExpiresAt: now.Add(time.Hour)})
+			state.Authorizations = append(state.Authorizations, model.Authorization{ID: "auth_bob_k8s", Mode: model.ModeK8s, TokenHash: "bob", TokenMode: model.TokenModeClaimed, Holder: "bob", Namespace: "ml", Active: true})
+			killer := &fakeKiller{}
+			authorizer := Authorizer{Proc: fakeProc{infos: leaseTestProcs()}, Runtime: leaseTestRuntime(), Killer: killer, BootID: "boot", Now: func() time.Time { return now }}
+			decisions, err := authorizer.Enforce(context.Background(), state, []model.GPUProcess{tc.proc})
+			slices.Sort(killer.killed)
+			if !slices.Equal(killer.killed, tc.want) {
+				t.Errorf("killed = %v, want %v; err=%v decisions=%+v", killer.killed, tc.want, err, decisions)
+			}
+		})
+	}
+}

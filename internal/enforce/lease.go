@@ -181,7 +181,12 @@ func (a Authorizer) enforceLeaseWorkloads(ctx context.Context, state model.State
 		if !keyRules && len(outside) > 0 {
 			var keyErr error
 			if _, keyRules, keyErr = a.matchAnyAuthorization(ctx, state, outside[0].GPU, info, nil, "", now); keyErr != nil {
-				resolveErr = keyErr
+				// Some key authorization might match the process, so the
+				// key-based rules decide its rows. They read only the
+				// authorizations of each GPU's holder, so they still stop it on
+				// a reserved or leased GPU; on a free GPU it waits for a pass
+				// that resolves.
+				keyRules = true
 				enforcementErrors = append(enforcementErrors, keyErr)
 			}
 		}
