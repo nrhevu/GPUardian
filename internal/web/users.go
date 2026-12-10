@@ -14,6 +14,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -677,6 +678,31 @@ func (s *UserStore) UpdateService(username string, patch ServiceAccountPatch) (P
 		return publicUser(users[i]), nil
 	}
 	return PublicUser{}, errors.New("user not found")
+}
+
+// RemoveAllowedNode takes a deleted server out of every service account's
+// allowed_nodes. An account can be left with none, and then leases nowhere
+// until an admin gives it a node.
+func (s *UserStore) RemoveAllowedNode(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	users, err := s.loadLocked()
+	if err != nil {
+		return err
+	}
+	changed := false
+	for i := range users {
+		kept := slices.DeleteFunc(slices.Clone(users[i].AllowedNodes), func(node string) bool { return node == id })
+		if len(kept) != len(users[i].AllowedNodes) {
+			users[i].AllowedNodes = kept
+			users[i].UpdatedAt = time.Now().UTC()
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return s.saveLocked(users)
 }
 
 func normalizeAllowedNodes(nodes []string) ([]string, error) {

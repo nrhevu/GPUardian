@@ -373,3 +373,37 @@ func TestLeaseAPIRefusesEveryoneButAServiceAccountWithTheScope(t *testing.T) {
 	}
 	wantStatus(t, f.do(http.MethodGet, "/api/leases", ""), http.StatusForbidden, "forbidden")
 }
+
+// Deleting a node takes it out of every service account's allowed_nodes, so
+// the admin can still edit an account whose list named it.
+func TestDeletingANodeRemovesItFromAllowedNodes(t *testing.T) {
+	f := newLeaseFixture(t)
+	f.allowOnly(f.nodeA, f.nodeB)
+	if _, err := f.server.Users.CreateService("solo", []string{f.nodeA}, 2); err != nil {
+		t.Fatal(err)
+	}
+	wantStatus(t, f.admin(http.MethodDelete, "/api/servers/"+f.nodeA, ""), http.StatusOK, "")
+	svc, _, _ := f.server.Users.Get("svc")
+	solo, _, _ := f.server.Users.Get("solo")
+	if !slices.Equal(svc.AllowedNodes, []string{f.nodeB}) || len(solo.AllowedNodes) != 0 {
+		t.Fatalf("allowed_nodes after the delete: svc %v, solo %v", svc.AllowedNodes, solo.AllowedNodes)
+	}
+	patched := wantStatus(t, f.admin(http.MethodPatch, "/api/users", `{"username":"solo","gpu_quota":3,"disabled":true}`), http.StatusOK, "")
+	if patched["gpu_quota"] != float64(3) || patched["disabled"] != true {
+		t.Fatalf("patched = %v", patched)
+	}
+	wantStatus(t, f.admin(http.MethodPatch, "/api/users", `{"username":"solo","allowed_nodes":["`+f.nodeB+`"]}`), http.StatusOK, "")
+}
+
+// A users file written before deletes cleaned allowed_nodes can still name a
+// deleted node. Quota and the disabled flag must stay editable.
+func TestStaleAllowedNodeDoesNotBlockOtherEdits(t *testing.T) {
+	f := newLeaseFixture(t)
+	if err := f.server.Registry.Delete(f.nodeA); err != nil {
+		t.Fatal(err)
+	}
+	patched := wantStatus(t, f.admin(http.MethodPatch, "/api/users", `{"username":"svc","gpu_quota":2,"disabled":true}`), http.StatusOK, "")
+	if patched["gpu_quota"] != float64(2) || patched["disabled"] != true {
+		t.Fatalf("patched = %v", patched)
+	}
+}

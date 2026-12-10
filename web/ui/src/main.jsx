@@ -3856,6 +3856,12 @@ function EditServiceAccountModal({ user, servers, onClose, onSubmit }) {
   const [disabled, setDisabled] = useState(Boolean(user.disabled));
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
+  // The stored list can name a node that was deleted since. The gateway
+  // refuses such an ID, so send only registered ones, and leave the list out
+  // when none is left so quota and the disabled flag still save.
+  const isRegistered = (id) => servers.some((server) => server.id === id);
+  const registeredNodes = Array.from(nodes).filter(isRegistered);
+  const clearedAllNodes = registeredNodes.length === 0 && (user.allowed_nodes || []).some(isRegistered);
   return (
     <Modal title={`Edit ${user.username}`} onClose={onClose} hideClose>
       <form
@@ -3866,7 +3872,9 @@ function EditServiceAccountModal({ user, servers, onClose, onSubmit }) {
           setPending(true);
           setError("");
           try {
-            await onSubmit({ username: user.username, allowed_nodes: Array.from(nodes), gpu_quota: Number(quota), disabled });
+            const patch = { username: user.username, gpu_quota: Number(quota), disabled };
+            if (registeredNodes.length > 0) patch.allowed_nodes = registeredNodes;
+            await onSubmit(patch);
           } catch (err) {
             setError(err.message);
           } finally {
@@ -3879,7 +3887,7 @@ function EditServiceAccountModal({ user, servers, onClose, onSubmit }) {
         {error && <div className="modal-error">{error}</div>}
         <div className="modal-actions">
           <button type="button" className="small-button" onClick={onClose} disabled={pending}>Cancel</button>
-          <button className="primary-button" disabled={pending || nodes.size === 0}>{pending ? "Saving" : "Save"}</button>
+          <button className="primary-button" disabled={pending || clearedAllNodes}>{pending ? "Saving" : "Save"}</button>
         </div>
       </form>
     </Modal>

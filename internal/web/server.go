@@ -654,6 +654,10 @@ func (s *Server) handleServerAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.clearFleetCache()
+		if err := s.Users.RemoveAllowedNode(id); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "the server was deleted, but removing it from service accounts failed: "+err.Error())
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]string{"deleted": id})
 	case action == "reservations" && r.Method == http.MethodPost:
 		var args protocol.RegisterArgs
