@@ -231,8 +231,9 @@ func applyNodeLease(row *history.LeaseRow, nodeLease model.NodeLease, now time.T
 	}
 	row.GPUs = gpus
 	row.Workloads = append([]model.LeaseWorkload(nil), nodeLease.Workloads...)
-	if !nodeLease.ExpiresAt.IsZero() {
-		expires := nodeLease.ExpiresAt.UTC()
+	// A renewal never shortens a lease, so an earlier expires_at is a node
+	// answer older than one the row already has.
+	if expires := nodeLease.ExpiresAt.UTC(); !expires.IsZero() && (row.ExpiresAt == nil || expires.After(*row.ExpiresAt)) {
 		row.ExpiresAt = &expires
 	}
 	row.NextReservationAt = nodeLease.NextReservationAt

@@ -202,6 +202,20 @@ func TestReconcilerRefreshesTimesFromTheNode(t *testing.T) {
 	}
 }
 
+// A list the node sent before a renewal landed must not undo the renewal.
+func TestReconcilerNeverMovesExpiryBack(t *testing.T) {
+	f := newLeaseFixture(t)
+	id := f.createActive("k", 1)
+	wantStatus(t, f.do(http.MethodPost, "/api/leases/"+id+"/renew", `{"ttl_seconds":3600}`), http.StatusOK, "")
+	f.node.mu.Lock()
+	f.node.leases[id].ExpiresAt = f.clock.Add(10 * time.Minute)
+	f.node.mu.Unlock()
+	f.server.reconcileLeases(context.Background())
+	if row := f.row(id); row.ExpiresAt == nil || !row.ExpiresAt.Equal(f.clock.Add(time.Hour)) {
+		t.Fatalf("expires_at = %v, want the renewed %v", row.ExpiresAt, f.clock.Add(time.Hour))
+	}
+}
+
 func TestReconcilerLeavesQuietNodesAlone(t *testing.T) {
 	f := newLeaseFixture(t)
 	id := f.createActive("k", 1)
