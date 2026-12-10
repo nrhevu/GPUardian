@@ -274,6 +274,12 @@ func (a Authorizer) enforce(ctx context.Context, state model.State, processes []
 	var decisions []Decision
 	var enforcementErrors []error
 	targeted := make(map[int]bool)
+	var leases leaseScopes
+	leases, state.Authorizations = splitLeaseScopes(state, now)
+	leaseDecided, err := a.enforceLeaseWorkloads(ctx, state, leases, processes, &decisions, targeted, now)
+	if err != nil {
+		enforcementErrors = append(enforcementErrors, err)
+	}
 	byGPU := map[int][]processView{}
 	for _, gpuProcess := range processes {
 		if err := ctx.Err(); err != nil {
@@ -281,6 +287,9 @@ func (a Authorizer) enforce(ctx context.Context, state model.State, processes []
 		}
 		if !usesGPUResources(gpuProcess) {
 			decisions = append(decisions, Decision{Process: gpuProcess, Action: "skip", Reason: "no gpu resource usage"})
+			continue
+		}
+		if leaseDecided[gpuProcess.PID] {
 			continue
 		}
 		if a.Proc == nil {
@@ -380,6 +389,10 @@ func (a Authorizer) evictExpiredReservedProcesses(ctx context.Context, state mod
 	if a.Proc == nil {
 		return nil, assessment, nil
 	}
+	// Lease scopes are never stale key scopes; enforceLeaseWorkloads stops the
+	// processes of ended leases. A live one still spares a process below.
+	var leases leaseScopes
+	leases, state.Authorizations = splitLeaseScopes(state, now)
 	tokensByHash := make(map[string]model.Token, len(state.Tokens))
 	for _, token := range state.Tokens {
 		tokensByHash[token.Hash] = token
@@ -546,6 +559,13 @@ func (a Authorizer) evictExpiredReservedProcesses(ctx context.Context, state mod
 			assessment.Leases[lease.ID] = false
 		}
 		if bypassed {
+			continue
+		}
+		if covered, err := a.leaseCovers(ctx, leases, cached.info, gpuProcess.GPU); err != nil {
+			markEvictionAssessmentUncertain(&assessment)
+			evictionErrors = append(evictionErrors, err)
+			continue
+		} else if covered {
 			continue
 		}
 
