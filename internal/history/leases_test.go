@@ -33,6 +33,7 @@ func TestLeaseTransitionTable(t *testing.T) {
 		{LeasePending, LeaseActive}:   true,
 		{LeasePending, LeaseReleased}: true,
 		{LeasePending, LeaseExpired}:  true,
+		{LeasePending, LeaseRevoked}:  true,
 		{LeaseActive, LeaseReleased}:  true,
 		{LeaseActive, LeaseExpired}:   true,
 		{LeaseActive, LeaseRevoked}:   true,

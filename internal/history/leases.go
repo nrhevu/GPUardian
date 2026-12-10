@@ -33,7 +33,7 @@ const (
 )
 
 var leaseTransitions = map[LeaseState][]LeaseState{
-	LeasePending: {LeaseActive, LeaseReleased, LeaseExpired},
+	LeasePending: {LeaseActive, LeaseReleased, LeaseExpired, LeaseRevoked},
 	LeaseActive:  {LeaseReleased, LeaseExpired, LeaseRevoked},
 }
 

@@ -200,6 +200,17 @@ func TestDeletingServiceAccountEndsItsLeasesAndTokens(t *testing.T) {
 	wantStatus(t, f.do(http.MethodGet, "/api/leases", ""), http.StatusUnauthorized, "unauthenticated")
 }
 
+// An admin deleting the account ends its leases, so a lease still pending
+// then ends revoked like an active one.
+func TestDeletingServiceAccountRevokesItsPendingLease(t *testing.T) {
+	f := newLeaseFixture(t)
+	id := f.lostPendingLease("k")
+	wantStatus(t, f.admin(http.MethodDelete, "/api/users", `{"username":"svc"}`), http.StatusOK, "")
+	if row := f.row(id); row.State != "revoked" || row.EndReason != "revoked" || row.EndedAt == nil {
+		t.Fatalf("lease = %s (%s), ended at %v", row.State, row.EndReason, row.EndedAt)
+	}
+}
+
 func TestAdminIssuesListsAndRevokesServiceTokens(t *testing.T) {
 	f := newLeaseFixture(t)
 	path := "/api/users/svc/access-tokens"

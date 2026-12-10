@@ -292,9 +292,8 @@ func (s *Server) applyNodeLeaseToRow(ctx context.Context, id string, nodeLease m
 }
 
 // applyNodeLease makes the row follow the node's view of the lease. A lease
-// that ended on the node moves the row to the matching final state, passing
-// through active when the row never saw the lease start. Final rows are left
-// alone.
+// that ended on the node moves the row to the matching final state. Final
+// rows are left alone.
 func applyNodeLease(row *history.LeaseRow, nodeLease model.NodeLease, now time.Time) error {
 	if row.State.Final() {
 		return history.ErrLeaseUnchanged
@@ -310,11 +309,6 @@ func applyNodeLease(row *history.LeaseRow, nodeLease model.NodeLease, now time.T
 		}
 	case model.NodeLeaseEnded:
 		target := endedState(nodeLease.EndReason)
-		if row.State == history.LeasePending && target == history.LeaseRevoked {
-			if err := row.MoveTo(history.LeaseActive, now); err != nil {
-				return err
-			}
-		}
 		endedAt := now
 		if nodeLease.EndedAt != nil {
 			endedAt = *nodeLease.EndedAt
@@ -363,11 +357,6 @@ func (s *Server) endRowFromNodeError(ctx context.Context, id string, rejection *
 		target := history.LeaseExpired
 		if rejection != nil && rejection.Code == protocol.LeaseCodeLeaseEnded {
 			target = endedState(rejection.EndReason)
-		}
-		if row.State == history.LeasePending && target == history.LeaseRevoked {
-			if err := row.MoveTo(history.LeaseActive, now); err != nil {
-				return err
-			}
 		}
 		return row.MoveTo(target, now)
 	})
