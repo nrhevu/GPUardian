@@ -97,6 +97,10 @@ func (s *Server) nodeAPIHandler() http.Handler {
 	mux.HandleFunc("/api/v1/show-keys", s.nodeAuth(s.handleNodeShowKeys))
 	mux.HandleFunc("/api/v1/allow", s.nodeAuth(s.handleNodeAllow))
 	mux.HandleFunc("/api/v1/revoke", s.nodeAuth(s.handleNodeRevoke))
+	mux.HandleFunc("/api/v1/leases", s.nodeAuth(s.handleNodeLeases))
+	mux.HandleFunc("/api/v1/leases/renew", s.nodeAuth(s.handleNodeLeaseRenew))
+	mux.HandleFunc("/api/v1/leases/end", s.nodeAuth(s.handleNodeLeaseEnd))
+	mux.HandleFunc("/api/v1/leases/workloads", s.nodeAuth(s.handleNodeLeaseWorkloads))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")

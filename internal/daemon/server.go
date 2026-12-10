@@ -74,7 +74,11 @@ type Server struct {
 	gpuPlacements        map[string]gpuPlacement
 	// sysfsRoot is where gpuDevices reads PCI device placement. Empty means
 	// /sys; tests point it at a fixture tree.
-	sysfsRoot          string
+	sysfsRoot string
+	// leaseWorkloadIdle counts, per ended lease workload authorization, the
+	// enforcement passes in a row that found no GPU process in it. Guarded by
+	// enforceMu.
+	leaseWorkloadIdle  map[string]int
 	Telemetry          *telemetry.Outbox
 	telemetryWriteMu   sync.Mutex
 	telemetryGapFrom   time.Time
@@ -1339,8 +1343,16 @@ func (s *Server) freshProcessSample(ctx context.Context, requested time.Time, gp
 	if requested.Before(startsAt) || !requested.Before(expiresAt) {
 		return nil
 	}
+	return s.sampleProcessesSince(ctx, requested)
+}
+
+// sampleProcessesSince samples GPU processes, sharing an in-flight sample only
+// if it started at or after requested.
+func (s *Server) sampleProcessesSince(ctx context.Context, requested time.Time) *processSample {
 	var sample processSample
-	if fresh, ok := s.GPU.(gpusmi.FreshProvider); ok {
+	if s.GPU == nil {
+		sample.err = errors.New("GPU provider is unavailable")
+	} else if fresh, ok := s.GPU.(gpusmi.FreshProvider); ok {
 		sample.rows, sample.err = fresh.FreshProcesses(ctx, requested)
 	} else {
 		sample.rows, sample.err = s.GPU.Processes(ctx)
@@ -1867,6 +1879,8 @@ func (s *Server) enforcePass(ctx context.Context, processes []model.GPUProcess, 
 		}
 	}
 	_ = s.Store.AppendAudits(enforcementAudits)
+	s.settleLeasesLocked(now)
+	s.pruneLeasesLocked(state, decisions, now)
 	cleanupOK := s.cleanupExpiredReservationsState(state)
 	cleanupOK = s.cleanupExpiredAuthorizationsState(state) && cleanupOK
 	s.cleanupFinishedBareAuthorizationsState(state)
@@ -1916,9 +1930,21 @@ func (s *Server) terminationTracker() *enforce.Terminations {
 	return s.terminations
 }
 
+// revoke revokes whatever id names. An admin revokes a GPU lease by its lease
+// ID, its reservation group, or one of its reservations; that ends the whole
+// lease, as LeaseEndArgs with reason revoked does.
 func (s *Server) revoke(id string) error {
 	s.enforceMu.Lock()
 	defer s.enforceMu.Unlock()
+	leaseID, found, err := s.Store.LeaseIDFor(strings.TrimSpace(id))
+	if err != nil {
+		return err
+	}
+	if found {
+		now := time.Now()
+		s.settleLeasesLocked(now)
+		return s.endLeaseLocked(leaseID, model.LeaseEndRevoked, now)
+	}
 	return s.Store.Revoke(id)
 }
 
@@ -2083,6 +2109,7 @@ func (s *Server) cleanupExpiredManagedCgroups() {
 			filtered.Leases = append(filtered.Leases, lease)
 		}
 	}
+	s.settleLeasesLocked(time.Now())
 	s.cleanupExpiredAuthorizationsState(filtered)
 	s.cleanupExpiredLeasesState(filtered)
 
@@ -2124,6 +2151,10 @@ func (s *Server) cleanupExpiredAuthorizationsState(state model.State) bool {
 	tokens := tokenValidityByHash(state.Tokens, now)
 	var released []model.Authorization
 	for _, authorization := range state.Authorizations {
+		// endLeaseLocked ends lease workloads; they have no token to expire.
+		if authorization.LeaseID != "" {
+			continue
+		}
 		if !authorization.Active || (!authorization.Revoked && !authorizationExpiredAt(authorization, now) && tokenValidForCleanup(tokens, authorization.TokenHash)) {
 			continue
 		}
@@ -2185,6 +2216,10 @@ func (s *Server) cleanupExpiredReservationsState(state model.State) bool {
 	}
 	var released []model.Reservation
 	for _, reservation := range state.Reservations {
+		// settleLeasesLocked ends an expired lease as a whole.
+		if reservation.LeaseID != "" {
+			continue
+		}
 		if !reservation.Active || (!reservation.Revoked && now.Before(reservation.ExpiresAt)) {
 			continue
 		}
