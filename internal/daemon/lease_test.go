@@ -1253,3 +1253,18 @@ func TestActiveLeaseDoesNotBlockStatePruning(t *testing.T) {
 		}
 	}
 }
+
+func TestRepeatedCreateReturnsTheLeaseAfterTheNodeLostGPUs(t *testing.T) {
+	node := newLeaseNode(t, false)
+	lease := node.create(t, "lse_big", 6)
+	node.Cfg.GPUCount = 4
+	args := protocol.LeaseCreateArgs{LeaseID: "lse_big", Holder: "inferencenx", GPUCount: 6, TTLSeconds: 600, Purpose: "run lse_big"}
+	again, created, err := node.createLease(context.Background(), args)
+	if err != nil || created || again.LeaseID != lease.LeaseID || len(again.GPUs) != 6 {
+		t.Fatalf("repeat create = %+v, created %v, err %v; want the existing lease", again, created, err)
+	}
+	args.LeaseID = "lse_new"
+	if _, _, err := node.createLease(context.Background(), args); leaseFailureOf(t, err).Code != protocol.LeaseCodeInvalidRequest {
+		t.Fatalf("new lease for more GPUs than the node has: %v", err)
+	}
+}

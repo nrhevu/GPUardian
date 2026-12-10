@@ -197,9 +197,6 @@ func (s *Server) createLease(ctx context.Context, args protocol.LeaseCreateArgs)
 
 	devices, _ := s.gpuDevices(ctx)
 	gpus := s.leaseGPUIndexes(devices)
-	if len(gpus) > 0 && args.GPUCount > len(gpus) {
-		return model.NodeLease{}, false, leaseInvalid("gpu_count must be at most the %d GPUs of this node", len(gpus))
-	}
 	metrics, _ := s.metricsForRead(ctx)
 	// Like a reservation, the busy check needs a GPU sample taken after this
 	// request arrived, and it is taken before enforceMu so a slow SMI exec
@@ -214,6 +211,11 @@ func (s *Server) createLease(ctx context.Context, args protocol.LeaseCreateArgs)
 		return model.NodeLease{}, false, err
 	} else if found {
 		return nodeLeaseView(existing, devices), false, nil
+	}
+	// This check reads the node's GPU list, which can change, so it runs after
+	// the lookup: a repeated create of a lease the node holds always returns it.
+	if len(gpus) > 0 && args.GPUCount > len(gpus) {
+		return model.NodeLease{}, false, leaseInvalid("gpu_count must be at most the %d GPUs of this node", len(gpus))
 	}
 	if sample.err != nil {
 		return model.NodeLease{}, false, fmt.Errorf("GPU process list: %w", sample.err)
