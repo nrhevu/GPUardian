@@ -31,6 +31,28 @@ class GpuardianClientAuthTests(unittest.TestCase):
             self.assertEqual(client._client.headers["Authorization"], "Bearer ga_secret")
             client.validate_auth()
 
+    def test_service_token_refused_by_session_endpoint_is_valid(self):
+        with patch("gpuardian_sdk.client.httpx.Client", FakeHTTPClient):
+            client = GpuardianClient("https://gateway.example", "ga_service")
+            client._client.next_response = httpx.Response(
+                403,
+                json={"error": "service accounts can use only the lease API and the capacity read", "code": "forbidden"},
+            )
+            client.validate_auth()
+
+    def test_other_session_refusals_fail_validation(self):
+        responses = [
+            httpx.Response(200, json={"authenticated": False}),
+            httpx.Response(403, json={"error": "admin access required"}),
+            httpx.Response(500, json={"error": "boom", "code": "forbidden"}),
+        ]
+        for response in responses:
+            with self.subTest(status=response.status_code), patch("gpuardian_sdk.client.httpx.Client", FakeHTTPClient):
+                client = GpuardianClient("https://gateway.example", "ga_secret")
+                client._client.next_response = response
+                with self.assertRaises(GpuardianError):
+                    client.validate_auth()
+
     def test_unauthorized_request_reports_invalid_access_token(self):
         with patch("gpuardian_sdk.client.httpx.Client", FakeHTTPClient):
             client = GpuardianClient("https://gateway.example", "ga_secret")

@@ -97,6 +97,11 @@ class GpuardianClient:
     def validate_auth(self) -> None:
         """Fail fast when the configured credential is invalid or expired."""
         resp = self._client.get("/api/session")
+        # The gateway refuses a service account's token on every endpoint
+        # outside the lease API with 403 forbidden, so that answer proves the
+        # token authenticated.
+        if resp.status_code == 403 and _error_body(resp).get("code") == "forbidden":
+            return
         if resp.status_code != 200:
             raise GpuardianError(f"credential validation failed: HTTP {resp.status_code}")
         body = resp.json()
