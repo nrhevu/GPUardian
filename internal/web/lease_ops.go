@@ -388,7 +388,7 @@ func (s *Server) renewLease(w http.ResponseWriter, r *http.Request, account leas
 		apiErr.write(w)
 		return
 	}
-	if apiErr := openLeaseOnly(row); apiErr != nil {
+	if apiErr := openLeaseOnly(account, row); apiErr != nil {
 		apiErr.write(w)
 		return
 	}
@@ -416,13 +416,16 @@ func (s *Server) renewLease(w http.ResponseWriter, r *http.Request, account leas
 }
 
 // openLeaseOnly answers for a lease that cannot take a renewal or workload:
-// 409 while pending, 410 once ended.
-func openLeaseOnly(row history.LeaseRow) *leaseAPIError {
+// 409 while pending, 410 once ended, and 403 on a node the account may no
+// longer use. Reading and ending such a lease still work.
+func openLeaseOnly(account leaseAccount, row history.LeaseRow) *leaseAPIError {
 	switch {
 	case row.State == history.LeasePending:
 		return errLeasePending()
 	case row.State.Final():
 		return errLeaseEnded(string(row.State), row.EndReason)
+	case !slices.Contains(account.AllowedNodes, row.Node):
+		return errNodeNotAllowed(row.Node)
 	}
 	return nil
 }
@@ -517,7 +520,7 @@ func (s *Server) addLeaseWorkload(w http.ResponseWriter, r *http.Request, accoun
 		apiErr.write(w)
 		return
 	}
-	if apiErr := openLeaseOnly(row); apiErr != nil {
+	if apiErr := openLeaseOnly(account, row); apiErr != nil {
 		apiErr.write(w)
 		return
 	}

@@ -258,3 +258,20 @@ func TestCreateWhoseRowVanishedNeverAnswersItsID(t *testing.T) {
 	}
 	f.createActive("k", 1)
 }
+
+// A lease on a node the account may no longer use takes no renewal and no
+// workload, but the account can still read it and release it.
+func TestLeaseOnANodeNoLongerAllowed(t *testing.T) {
+	f := newLeaseFixture(t)
+	id := f.createActive("k", 1)
+	f.allowOnly(f.nodeB)
+	wantStatus(t, f.do(http.MethodPost, "/api/leases/"+id+"/renew", `{"ttl_seconds":3600}`), http.StatusForbidden, "node_not_allowed")
+	wantStatus(t, f.do(http.MethodPost, "/api/leases/"+id+"/workloads", `{"runtime":"docker","container":"c"}`), http.StatusForbidden, "node_not_allowed")
+	if got := wantStatus(t, f.do(http.MethodGet, "/api/leases/"+id, ""), http.StatusOK, ""); got["expires_at"] != "2026-12-10T08:10:00Z" || len(got["workloads"].([]any)) != 0 {
+		t.Fatalf("lease = %v", got)
+	}
+	wantStatus(t, f.do(http.MethodDelete, "/api/leases/"+id, ""), http.StatusNoContent, "")
+	if f.node.active() != 0 || f.row(id).State != "released" {
+		t.Fatalf("node holds %d leases, row is %s", f.node.active(), f.row(id).State)
+	}
+}
