@@ -64,6 +64,8 @@ type Server struct {
 	nodeInfo            map[string]nodeInfoEntry
 	reconcileMu         sync.Mutex
 	reconcileSeen       map[string]reconcileState
+	leaseLimiter        *leaseRateLimiter
+	leaseNudge          chan struct{}
 }
 
 type reconcileState struct {
@@ -165,6 +167,9 @@ type serverSnapshot struct {
 	// failed with Error.
 	Stale      bool      `json:"stale,omitempty"`
 	SnapshotAt time.Time `json:"snapshot_at,omitzero"`
+	// LeaseRefs maps the lease_id of a reservation in Snapshot to the
+	// https ref_url its lease was created with, for leases that have one.
+	LeaseRefs map[string]string `json:"lease_refs,omitempty"`
 }
 
 type lastNodeSnapshot struct {
@@ -190,6 +195,8 @@ func New(cfg config.Config) *Server {
 		managedKeySync: make(chan struct{}, 1),
 		managedKeyNode: make(map[string]managedKeyNodeState),
 		events:         newFleetEvents(),
+		leaseLimiter:   newLeaseRateLimiter(leaseRequestsPerMin, leaseRatePeriod),
+		leaseNudge:     make(chan struct{}, 1),
 	}
 }
 
@@ -238,6 +245,7 @@ func (s *Server) Run(ctx context.Context) error {
 	go s.runHistoryCollector(ctx)
 	go s.runHistoryRetention(ctx)
 	go s.runManagedKeySync(ctx)
+	go s.runLeaseReconciler(ctx)
 	httpServer := &http.Server{
 		Addr:              s.Cfg.WebAddr,
 		Handler:           s.routes(),
@@ -298,6 +306,9 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/servers/", s.requireSession(s.handleServerAction))
 	mux.HandleFunc("/api/node-layout", s.requireSession(s.handleNodeLayout))
 	mux.HandleFunc("/api/fleet/snapshot", s.requireSession(s.handleFleetSnapshot))
+	mux.HandleFunc("/api/leases", s.handleLeases)
+	mux.HandleFunc("/api/leases/", s.handleLeases)
+	mux.HandleFunc("/api/capacity", s.handleCapacity)
 	mux.HandleFunc("/api/events", s.handleEvents)
 	mux.HandleFunc("/api/history/summary", s.requireSession(s.handleHistorySummary))
 	mux.HandleFunc("/api/history/search", s.requireSession(s.handleHistorySearch))
@@ -430,9 +441,13 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, "cannot delete the current user")
 			return
 		}
+		doomed, found, _ := s.Users.Get(req.Username)
 		if err := s.Users.Delete(req.Username); err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
+		}
+		if found && doomed.Role == RoleService {
+			s.endAccountLeases(r.Context(), doomed.Username)
 		}
 		s.requestManagedKeySync()
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -802,6 +817,8 @@ func (s *Server) handleServerAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.clearFleetCache()
+		// The group may be a lease; the node has ended it as revoked.
+		s.nudgeLeaseReconciler()
 		writeJSON(w, http.StatusOK, result)
 	default:
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -847,6 +864,7 @@ func (s *Server) handleFleetSnapshot(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("compact") == "1" {
 		out = compactFleetSnapshot(out)
 	}
+	out = s.withLeaseRefs(r.Context(), out)
 	writeJSON(w, http.StatusOK, out)
 }
 
