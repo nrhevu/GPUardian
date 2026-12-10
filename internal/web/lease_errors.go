@@ -2,6 +2,7 @@ package web
 
 import (
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"time"
@@ -119,6 +120,10 @@ func errLookupBusy(message string, retryAfter time.Duration) *leaseAPIError {
 	return e
 }
 
-func errInternal(message string) *leaseAPIError {
-	return newLeaseError(http.StatusInternalServerError, "internal_error", message, nil)
+// errInternal answers a failure inside the gateway, such as a store or
+// registry error. The cause goes to the gateway's log: its text can name
+// files and queries that are no business of the caller.
+func errInternal(cause error) *leaseAPIError {
+	log.Printf("lease API: %v", cause)
+	return newLeaseError(http.StatusInternalServerError, "internal_error", "internal error", nil)
 }

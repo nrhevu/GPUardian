@@ -110,7 +110,7 @@ func (s *Server) handleLeases(w http.ResponseWriter, r *http.Request) {
 	}
 	defer release()
 	if s.History == nil {
-		errInternal("lease store is unavailable").write(w)
+		errInternal(errors.New("lease store is unavailable")).write(w)
 		return
 	}
 	switch route {
@@ -431,7 +431,7 @@ func (s *Server) nodeNameFor(id string) string {
 func (s *Server) getLease(w http.ResponseWriter, r *http.Request, account leaseAccount, id string) {
 	row, found, err := s.History.Lease(r.Context(), account.Name, id)
 	if err != nil {
-		errInternal(err.Error()).write(w)
+		errInternal(err).write(w)
 		return
 	}
 	if !found {
@@ -476,7 +476,7 @@ func (s *Server) listLeases(w http.ResponseWriter, r *http.Request, account leas
 	}
 	rows, err := s.History.ListLeases(r.Context(), filter)
 	if err != nil {
-		errInternal(err.Error()).write(w)
+		errInternal(err).write(w)
 		return
 	}
 	var next *string
@@ -519,7 +519,7 @@ func decodeLeaseCursor(value string) (history.LeaseCursor, bool) {
 func (s *Server) accountLease(ctx context.Context, account leaseAccount, id string) (history.LeaseRow, *leaseAPIError) {
 	row, found, err := s.History.Lease(ctx, account.Name, id)
 	if err != nil {
-		return history.LeaseRow{}, errInternal(err.Error())
+		return history.LeaseRow{}, errInternal(err)
 	}
 	if !found {
 		return history.LeaseRow{}, errLeaseNotFound()

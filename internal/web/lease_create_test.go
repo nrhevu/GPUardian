@@ -275,3 +275,21 @@ func TestLeaseOnANodeNoLongerAllowed(t *testing.T) {
 		t.Fatalf("node holds %d leases, row is %s", f.node.active(), f.row(id).State)
 	}
 }
+
+// A store or registry failure answers a generic message; the cause goes to the
+// gateway's log, not to the caller.
+func TestInternalErrorsHideTheirCause(t *testing.T) {
+	f := newLeaseFixture(t)
+	id := f.createActive("k", 1)
+	if err := f.server.History.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/api/leases", "/api/leases/" + id} {
+		if got := wantStatus(t, f.do(http.MethodGet, path, ""), http.StatusInternalServerError, "internal_error"); got["error"] != "internal error" {
+			t.Errorf("GET %s answered %q", path, got["error"])
+		}
+	}
+	if got := wantStatus(t, f.do(http.MethodPost, "/api/leases", f.createBody("k2", 1)), http.StatusInternalServerError, "internal_error"); got["error"] != "internal error" {
+		t.Errorf("create answered %q", got["error"])
+	}
+}

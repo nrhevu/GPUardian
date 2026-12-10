@@ -1,6 +1,7 @@
 package web
 
 import (
+	"fmt"
 	"net/http"
 	"slices"
 	"sort"
@@ -54,7 +55,7 @@ func (s *Server) handleCapacity(w http.ResponseWriter, r *http.Request) {
 	}
 	fleet, err := s.cachedFleetSnapshot(r.Context())
 	if err != nil {
-		errInternal("cannot read the fleet snapshot: " + err.Error()).write(w)
+		errInternal(fmt.Errorf("cannot read the fleet snapshot: %w", err)).write(w)
 		return
 	}
 	nodes := make([]capacityNode, 0, len(wanted))

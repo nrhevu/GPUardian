@@ -25,7 +25,7 @@ const (
 func (s *Server) leaseNodeRecord(id string) (ServerRecord, *leaseAPIError) {
 	record, found, err := s.Registry.Get(id)
 	if err != nil {
-		return ServerRecord{}, errInternal(err.Error())
+		return ServerRecord{}, errInternal(err)
 	}
 	if !found {
 		return ServerRecord{}, errNodeUnavailable("node " + id + " is not registered")
@@ -80,7 +80,7 @@ func (s *Server) createLease(w http.ResponseWriter, r *http.Request, account lea
 	hash := leaseRequestHash(req)
 	existing, err := s.History.ListLeases(ctx, history.LeaseFilter{Account: account.Name, IdempotencyKey: req.IdempotencyKey, Limit: 1})
 	if err != nil {
-		errInternal(err.Error()).write(w)
+		errInternal(err).write(w)
 		return
 	}
 	if len(existing) > 0 {
@@ -111,7 +111,7 @@ func (s *Server) createLease(w http.ResponseWriter, r *http.Request, account lea
 	}
 	result, err := s.History.CreateLease(ctx, row, account.Quota)
 	if err != nil {
-		errInternal(err.Error()).write(w)
+		errInternal(err).write(w)
 		return
 	}
 	switch result.Outcome {
@@ -186,7 +186,7 @@ func (f *leaseCreateFlights) do(id string, confirm func() leaseConfirmation) lea
 	if f.running == nil {
 		f.running = make(map[string]*leaseCreateFlight)
 	}
-	flight := &leaseCreateFlight{done: make(chan struct{}), outcome: leaseConfirmation{err: errInternal("the lease create stopped unexpectedly")}}
+	flight := &leaseCreateFlight{done: make(chan struct{}), outcome: leaseConfirmation{err: newLeaseError(http.StatusInternalServerError, "internal_error", "internal error", nil)}}
 	f.running[id] = flight
 	f.mu.Unlock()
 	defer func() {
@@ -212,7 +212,7 @@ func (s *Server) confirmLease(ctx context.Context, record ServerRecord, id strin
 	return s.leaseCreates.do(id, func() leaseConfirmation {
 		row, sentBefore, err := s.markLeaseCreateSent(ctx, id)
 		if err != nil {
-			return leaseConfirmation{err: errInternal(err.Error())}
+			return leaseConfirmation{err: errInternal(err)}
 		}
 		if row.State != history.LeasePending {
 			return leaseConfirmation{row: row}
@@ -230,7 +230,7 @@ func (s *Server) confirmLease(ctx context.Context, record ServerRecord, id strin
 			case errors.Is(updateErr, history.ErrLeaseNotFound):
 				// Nothing tracks the node's lease any more, so it must not hold GPUs.
 				_, _ = s.Client.EndLease(ctx, record, protocol.LeaseEndArgs{LeaseID: id, Reason: model.LeaseEndReleased})
-				return leaseConfirmation{err: errInternal("lease " + id + " vanished while its node created it")}
+				return leaseConfirmation{err: errInternal(errors.New("lease " + id + " vanished while its node created it"))}
 			case updateErr != nil:
 				return leaseConfirmation{row: row, pending: true}
 			}
@@ -405,7 +405,7 @@ func (s *Server) renewLease(w http.ResponseWriter, r *http.Request, account leas
 	}
 	updated, err := s.applyNodeLeaseToRow(ctx, row.ID, nodeLease)
 	if err != nil {
-		errInternal(err.Error()).write(w)
+		errInternal(err).write(w)
 		return
 	}
 	if updated.State.Final() {
@@ -444,7 +444,7 @@ func (s *Server) writeLeaseOpError(ctx context.Context, w http.ResponseWriter, r
 	case protocol.LeaseCodeLeaseEnded, protocol.LeaseCodeLeaseNotFound:
 		ended, updateErr := s.endRowFromNodeError(ctx, row.ID, rejection)
 		if updateErr != nil {
-			errInternal(updateErr.Error()).write(w)
+			errInternal(updateErr).write(w)
 			return
 		}
 		errLeaseEnded(string(ended.State), ended.EndReason).write(w)
@@ -500,7 +500,7 @@ func (s *Server) releaseOnNode(ctx context.Context, record ServerRecord, row his
 		return errNodeUnavailable("node " + record.Name + " did not end the lease")
 	}
 	if _, err := s.applyNodeLeaseToRow(ctx, row.ID, nodeLease); err != nil {
-		return errInternal(err.Error())
+		return errInternal(err)
 	}
 	return nil
 }
@@ -549,7 +549,7 @@ func (s *Server) addLeaseWorkload(w http.ResponseWriter, r *http.Request, accoun
 		return nil
 	})
 	if err != nil {
-		errInternal(err.Error()).write(w)
+		errInternal(err).write(w)
 		return
 	}
 	status := http.StatusOK
