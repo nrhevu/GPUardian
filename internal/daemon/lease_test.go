@@ -34,6 +34,7 @@ type leaseTestRuntime struct {
 	daemonFakeRuntime
 	dockerNames map[string]string
 	podman      map[string]runtimepkg.PodmanContainer
+	noSession   bool
 }
 
 func (r leaseTestRuntime) DockerContainerName(_ context.Context, id string) (string, error) {
@@ -45,6 +46,9 @@ func (r leaseTestRuntime) DockerContainerName(_ context.Context, id string) (str
 }
 
 func (r leaseTestRuntime) InspectPodmanContainer(_ context.Context, ownerUID int, nameOrID string) (runtimepkg.PodmanContainer, error) {
+	if r.noSession {
+		return runtimepkg.PodmanContainer{}, &runtimepkg.NoUserSessionError{Username: "nobody", RuntimeDir: "/run/user/" + strconv.Itoa(ownerUID)}
+	}
 	container, ok := r.podman[strconv.Itoa(ownerUID)+"/"+nameOrID]
 	if !ok {
 		return runtimepkg.PodmanContainer{}, runtimepkg.ErrNotFound
@@ -778,6 +782,14 @@ func TestLeaseAddRootlessPodmanWorkload(t *testing.T) {
 	if _, _, err := add("inx-1", "gpuardian-no-such-user"); leaseFailureOf(t, err).Code != protocol.LeaseCodeInvalidRequest {
 		t.Fatalf("unknown owner: %v", err)
 	}
+	runtime := node.Runtime.(leaseTestRuntime)
+	runtime.noSession = true
+	node.Runtime = runtime
+	if _, _, err := add("inx-1", "nobody"); leaseFailureOf(t, err).Code != protocol.LeaseCodeContainerNotFound {
+		t.Fatalf("owner without a user session: %v", err)
+	}
+	runtime.noSession = false
+	node.Runtime = runtime
 	if rows := leaseWorkloadRows(t, node.Server, "lse_a"); rows != 0 {
 		t.Fatalf("failed adds stored %d workloads", rows)
 	}

@@ -191,7 +191,8 @@ func TestCapacityModelsGroupsByVendorAndModel(t *testing.T) {
 		{ID: 0, Vendor: "NVIDIA", Model: "H100", MemoryUsedBytes: &used},
 		{ID: 1, Vendor: "AMD", Model: "MI355X", MemoryUsedBytes: &used},
 		{ID: 2, Vendor: "AMD", Model: "MI350X", MemoryUsedBytes: &used},
-		{ID: 3, Vendor: "AMD", Model: "MI350X"},
+		// The amd-smi provider reports the vendor in lower case.
+		{ID: 3, Vendor: "amd", Model: "MI350X"},
 	}}
 	models := capacityModels(snapshot, now)
 	var got []string

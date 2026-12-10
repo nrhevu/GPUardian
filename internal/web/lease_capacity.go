@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"gpuardian/internal/model"
@@ -150,10 +151,11 @@ func capacityModels(snapshot model.NodeSnapshot, now time.Time) []capacityModel 
 	counts := make(map[key]*capacityModel)
 	nextByModel := make(map[key]time.Time)
 	for _, gpu := range snapshot.GPUs {
-		k := key{gpu.Vendor, gpu.Model}
+		// Leases report the vendor in upper case (AMD, NVIDIA), so capacity does too.
+		k := key{strings.ToUpper(gpu.Vendor), gpu.Model}
 		entry := counts[k]
 		if entry == nil {
-			entry = &capacityModel{Vendor: gpu.Vendor, Model: gpu.Model}
+			entry = &capacityModel{Vendor: k.vendor, Model: gpu.Model}
 			counts[k] = entry
 		}
 		entry.Total++

@@ -490,6 +490,12 @@ func (s *Server) resolveRootlessLeaseContainer(ctx context.Context, workload lea
 	}
 	defer release()
 	container, err := inspector.InspectPodmanContainer(ctx, workload.owner.uid, workload.spec.Container)
+	var noSession *runtime.NoUserSessionError
+	if errors.As(err, &noSession) {
+		return "", &leaseFailure{status: http.StatusUnprocessableEntity, body: protocol.LeaseError{
+			Error: err.Error(), Code: protocol.LeaseCodeContainerNotFound,
+		}}
+	}
 	if errors.Is(err, runtime.ErrNotFound) {
 		return "", &leaseFailure{status: http.StatusUnprocessableEntity, body: protocol.LeaseError{
 			Error: fmt.Sprintf("podman container %q not found for %s; create it before adding it to the lease", workload.spec.Container, workload.owner.name),
