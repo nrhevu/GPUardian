@@ -1,8 +1,10 @@
 # GPU lease API
 
-**Status: draft contract, 2026-12-10. Nothing on this page is implemented.**
-[LEASE-DESIGN.md](LEASE-DESIGN.md) explains what GPUardian has to change to
-serve it, and lists the decisions still open.
+**Status: implemented, 2026-12-10.** The gateway serves this API. A node
+serves leases once its daemon runs a build with the `lease_v1` capability;
+`GET /api/capacity` reports it as `leases_supported`.
+[LEASE-DESIGN.md](LEASE-DESIGN.md) explains how GPUardian serves it, and lists
+the decisions still open.
 
 A lease is a reservation of `gpu_count` GPUs on one node. GPUardian picks the
 GPUs. The lease lives while its caller renews it, and it carries the

@@ -1,9 +1,9 @@
 # About GPU leases
 
-**Status: draft, 2026-12-10. Nothing on this page is implemented.** The
-contract itself is in [LEASE-API.md](LEASE-API.md). This page explains why
-GPUardian needs a new object for it, what each component has to change, and
-which decisions are still open.
+**Status: implemented, 2026-12-10.** The contract itself is in
+[LEASE-API.md](LEASE-API.md). This page explains why GPUardian needs a new
+object for it, what each component changes, and which decisions are still
+open.
 
 The first caller is InferenceNX. Its control plane books GPUs for hosted
 inference runs through the gateway with a service account. Its workers hold
@@ -64,7 +64,7 @@ it gates `reservation_external_session_id` today.
 - **Stop on end.** When a lease group is revoked or expires, the daemon keeps
   the ended scoped authorizations as tombstones. On each pass it stops any
   process that matches a tombstone and holds memory on a GPU. It drops a
-  tombstone once no process matches it.
+  tombstone after three passes in a row in which no process matches it.
 - **Name.** The code already has a legacy `model.Lease` with its own
   `leases` snapshot field and "legacy lease" errors. New daemon code uses a
   `LeaseID` field on the existing reservation and authorization records and
