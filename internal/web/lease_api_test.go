@@ -706,3 +706,55 @@ func snapshotWithGPUs(n int) model.NodeSnapshot {
 }
 
 func ptrTo[T any](v T) *T { return &v }
+
+func TestNodeCreateRejectionsAsTheDaemonSendsThem(t *testing.T) {
+	tests := []struct {
+		name       string
+		rejection  *NodeStatusError
+		wantStatus int
+		wantCode   string
+		check      func(t *testing.T, body map[string]any)
+	}{
+		{
+			name:       "insufficient_gpus with free omitted still reports free 0 and a null next_free_at",
+			rejection:  &NodeStatusError{Status: http.StatusConflict, Message: "none free", Lease: &protocol.LeaseError{Code: protocol.LeaseCodeInsufficientGPUs, Error: "none free"}},
+			wantStatus: http.StatusConflict, wantCode: "insufficient_gpus",
+			check: func(t *testing.T, body map[string]any) {
+				if body["requested"] != float64(2) || body["free"] != float64(0) {
+					t.Fatalf("body = %v", body)
+				}
+				if value, present := body["next_free_at"]; !present || value != nil {
+					t.Fatalf("next_free_at = %v (present=%v)", value, present)
+				}
+			},
+		},
+		{
+			name:       "node invalid_request is a rejection",
+			rejection:  &NodeStatusError{Status: http.StatusBadRequest, Message: "bad purpose", Lease: &protocol.LeaseError{Code: protocol.LeaseCodeInvalidRequest, Error: "bad purpose"}},
+			wantStatus: http.StatusBadRequest, wantCode: "invalid_request",
+		},
+		{
+			name:       "node internal_error becomes node_unavailable",
+			rejection:  &NodeStatusError{Status: http.StatusInternalServerError, Message: "no process list", Lease: &protocol.LeaseError{Code: "internal_error", Error: "no process list"}},
+			wantStatus: http.StatusServiceUnavailable, wantCode: "node_unavailable",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			f := newLeaseFixture(t)
+			f.node.createFault = func(protocol.LeaseCreateArgs, *fakeLeaseNode) error {
+				f.node.createFault = nil
+				return test.rejection
+			}
+			body := wantStatus(t, f.do(http.MethodPost, "/api/leases", f.createBody("k", 2)), test.wantStatus, test.wantCode)
+			if test.check != nil {
+				test.check(t, body)
+			}
+			list := wantStatus(t, f.do(http.MethodGet, "/api/leases?state=pending,active", ""), http.StatusOK, "")
+			if len(list["leases"].([]any)) != 0 {
+				t.Fatalf("a refused create left a row: %v", list)
+			}
+			f.createActive("k", 2)
+		})
+	}
+}
