@@ -732,12 +732,14 @@ func (s *Store) AddAuthorization(authorization model.Authorization) error {
 	if err := s.loadLocked(); err != nil {
 		return err
 	}
-	if err := checkTotalCapacity("authorization", len(s.state.Authorizations), 1, maxTotalAuthorizations); err != nil {
+	drop, freed := s.endedWorkloadsToDropLocked(1)
+	if err := checkTotalCapacity("authorization", len(s.state.Authorizations)-freed, 1, maxTotalAuthorizations); err != nil {
 		return err
 	}
 	if err := s.checkActiveAuthorizationCapacityLocked(authorization, time.Now().UTC(), -1); err != nil {
 		return err
 	}
+	s.dropEndedWorkloadsLocked(drop)
 	s.state.Authorizations = append(s.state.Authorizations, authorization)
 	return s.saveLocked()
 }

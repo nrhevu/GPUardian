@@ -239,7 +239,8 @@ func (s *Store) CreateLease(record LeaseRecord, reservations []model.Reservation
 	if err := checkTotalCapacity("reservation", len(s.state.Reservations), len(reservations), maxTotalReservations); err != nil {
 		return err
 	}
-	if err := checkTotalCapacity("authorization", len(s.state.Authorizations), len(workloads), maxTotalAuthorizations); err != nil {
+	drop, freed := s.endedWorkloadsToDropLocked(len(workloads))
+	if err := checkTotalCapacity("authorization", len(s.state.Authorizations)-freed, len(workloads), maxTotalAuthorizations); err != nil {
 		return err
 	}
 	for _, requested := range reservations {
@@ -252,6 +253,7 @@ func (s *Store) CreateLease(record LeaseRecord, reservations []model.Reservation
 	if evict >= 0 {
 		s.leases = append(s.leases[:evict], s.leases[evict+1:]...)
 	}
+	s.dropEndedWorkloadsLocked(drop)
 	s.leases = append(s.leases, cloneLeaseRecord(record))
 	s.state.Reservations = append(s.state.Reservations, reservations...)
 	s.state.Authorizations = append(s.state.Authorizations, workloads...)
@@ -327,11 +329,80 @@ func (s *Store) AddLeaseWorkload(authorization model.Authorization) error {
 	if _, err := s.activeLeaseLocked(authorization.LeaseID); err != nil {
 		return err
 	}
-	if err := checkTotalCapacity("authorization", len(s.state.Authorizations), 1, maxTotalAuthorizations); err != nil {
+	drop, freed := s.endedWorkloadsToDropLocked(1)
+	if err := checkTotalCapacity("authorization", len(s.state.Authorizations)-freed, 1, maxTotalAuthorizations); err != nil {
 		return err
 	}
+	s.dropEndedWorkloadsLocked(drop)
 	s.state.Authorizations = append(s.state.Authorizations, authorization)
 	return s.saveLocked()
+}
+
+// endedWorkloadsToDropLocked picks the leases whose ended workload
+// authorizations must go so that adding more authorizations fits under the
+// node's cap, longest-ended first, and reports how many rows that frees. An
+// ended lease keeps its workloads only to stop a container that restarts, and
+// that must never lock other users out of allow: under heavy lease churn the
+// oldest ended leases stop being enforced early instead. Rows of a lease the
+// node no longer remembers go first.
+func (s *Store) endedWorkloadsToDropLocked(adding int) (map[string]bool, int) {
+	excess := len(s.state.Authorizations) + adding - maxTotalAuthorizations
+	if excess <= 0 {
+		return nil, 0
+	}
+	rows := make(map[string]int)
+	for _, authorization := range s.state.Authorizations {
+		if authorization.LeaseID != "" {
+			rows[authorization.LeaseID]++
+		}
+	}
+	endedAt := make(map[string]time.Time, len(rows))
+	for id := range rows {
+		endedAt[id] = time.Time{}
+	}
+	for _, record := range s.leases {
+		if _, ok := endedAt[record.ID]; !ok {
+			continue
+		}
+		if record.End == nil {
+			delete(endedAt, record.ID)
+		} else {
+			endedAt[record.ID] = record.End.At
+		}
+	}
+	ids := make([]string, 0, len(endedAt))
+	for id := range endedAt {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		if !endedAt[ids[i]].Equal(endedAt[ids[j]]) {
+			return endedAt[ids[i]].Before(endedAt[ids[j]])
+		}
+		return ids[i] < ids[j]
+	})
+	drop := make(map[string]bool)
+	freed := 0
+	for _, id := range ids {
+		if freed >= excess {
+			break
+		}
+		drop[id] = true
+		freed += rows[id]
+	}
+	return drop, freed
+}
+
+func (s *Store) dropEndedWorkloadsLocked(drop map[string]bool) {
+	if len(drop) == 0 {
+		return
+	}
+	authorizations := s.state.Authorizations[:0]
+	for _, authorization := range s.state.Authorizations {
+		if !drop[authorization.LeaseID] {
+			authorizations = append(authorizations, authorization)
+		}
+	}
+	s.state.Authorizations = authorizations
 }
 
 func (s *Store) activeLeaseLocked(id string) (*LeaseRecord, error) {

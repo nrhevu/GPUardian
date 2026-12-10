@@ -335,3 +335,46 @@ func TestStatusShowsLeaseIDOnReservationsAndWorkloads(t *testing.T) {
 		t.Fatalf("authorizations = %+v", status.Authorizations)
 	}
 }
+
+func TestEndedLeaseWorkloadsGiveWayAtTheAuthorizationCap(t *testing.T) {
+	st := testStore(t)
+	addTestLease(t, st, "lse_live", []int{0}, 10*time.Minute)
+	st.mu.Lock()
+	for i := 1; i < maxTotalAuthorizations; i++ {
+		id := fmt.Sprintf("lse_ended_%04d", i)
+		st.leases = append(st.leases, LeaseRecord{
+			ID: id, GroupID: "grp_" + id, Holder: "inferencenx", CreatedAt: leaseTestNow,
+			End: &LeaseEnd{At: leaseTestNow.Add(time.Duration(i) * time.Second), Reason: model.LeaseEndReleased, GPUs: []int{1}, ExpiresAt: leaseTestNow},
+		})
+		st.state.Authorizations = append(st.state.Authorizations, model.Authorization{
+			ID: NewAuthorizationID(), Mode: model.ModeDocker, TokenHash: LeaseTokenHash(id), TokenMode: model.TokenModeReserved,
+			Holder: "inferencenx", ContainerPattern: "inx", LeaseID: id, CreatedAt: leaseTestNow,
+		})
+	}
+	st.mu.Unlock()
+	key := model.Authorization{
+		ID: NewAuthorizationID(), Mode: model.ModeDocker, TokenHash: "alice", TokenMode: model.TokenModeReserved,
+		Holder: "alice", ContainerPattern: "alice-train", CreatedAt: leaseTestNow, Active: true,
+	}
+	if err := st.AddAuthorization(key); err != nil {
+		t.Fatalf("a key authorization was refused while ended lease workloads fill the cap: %v", err)
+	}
+	if err := st.AddLeaseWorkload(model.Authorization{
+		ID: NewAuthorizationID(), Mode: model.ModeDocker, TokenHash: LeaseTokenHash("lse_live"), TokenMode: model.TokenModeReserved,
+		Holder: "inferencenx", ContainerPattern: "inx-side", LeaseID: "lse_live", CreatedAt: leaseTestNow, Active: true,
+	}); err != nil {
+		t.Fatalf("a workload of an active lease was refused: %v", err)
+	}
+	snapshot, _ := st.Snapshot()
+	rows := map[string]int{}
+	for _, authorization := range snapshot.Authorizations {
+		rows[authorization.LeaseID]++
+	}
+	if len(snapshot.Authorizations) != maxTotalAuthorizations || rows["lse_ended_0001"] != 0 || rows["lse_ended_0002"] != 0 || rows["lse_ended_0003"] != 1 || rows["lse_live"] != 2 || rows[""] != 1 {
+		t.Fatalf("after two adds: %d rows, ended_0001=%d ended_0002=%d ended_0003=%d live=%d key=%d; want the two longest-ended dropped",
+			len(snapshot.Authorizations), rows["lse_ended_0001"], rows["lse_ended_0002"], rows["lse_ended_0003"], rows["lse_live"], rows[""])
+	}
+	if _, found, _ := st.LeaseState("lse_ended_0001"); !found {
+		t.Fatal("dropping an ended lease's workloads also forgot the lease")
+	}
+}
