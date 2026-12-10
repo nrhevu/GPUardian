@@ -232,7 +232,8 @@ func (s *Store) CreateLease(record LeaseRecord, reservations []model.Reservation
 			return ErrLeaseExists
 		}
 	}
-	if err := s.makeRoomForLeaseLocked(); err != nil {
+	evict, err := s.leaseToEvictLocked()
+	if err != nil {
 		return err
 	}
 	if err := checkTotalCapacity("reservation", len(s.state.Reservations), len(reservations), maxTotalReservations); err != nil {
@@ -248,17 +249,23 @@ func (s *Store) CreateLease(record LeaseRecord, reservations []model.Reservation
 			}
 		}
 	}
+	if evict >= 0 {
+		s.leases = append(s.leases[:evict], s.leases[evict+1:]...)
+	}
 	s.leases = append(s.leases, cloneLeaseRecord(record))
 	s.state.Reservations = append(s.state.Reservations, reservations...)
 	s.state.Authorizations = append(s.state.Authorizations, workloads...)
 	return s.saveLocked()
 }
 
-// makeRoomForLeaseLocked forgets the longest-ended lease when the record
-// limit is reached, so a node under heavy lease churn keeps accepting leases.
-func (s *Store) makeRoomForLeaseLocked() error {
+// leaseToEvictLocked returns the index of the longest-ended lease when the
+// record limit is reached, so a node under heavy lease churn keeps accepting
+// leases, and -1 when there is room. The next PruneLeases removes the evicted
+// lease's ended workload authorizations, so its workloads are no longer
+// stopped.
+func (s *Store) leaseToEvictLocked() (int, error) {
 	if len(s.leases) < maxTotalLeaseRecords {
-		return nil
+		return -1, nil
 	}
 	oldest := -1
 	for i, record := range s.leases {
@@ -267,10 +274,9 @@ func (s *Store) makeRoomForLeaseLocked() error {
 		}
 	}
 	if oldest < 0 {
-		return fmt.Errorf("lease limit exceeded: %d leases are active", len(s.leases))
+		return -1, fmt.Errorf("lease limit exceeded: %d leases are active", len(s.leases))
 	}
-	s.leases = append(s.leases[:oldest], s.leases[oldest+1:]...)
-	return nil
+	return oldest, nil
 }
 
 // RenewLease moves an active lease's expiry forward to expiresAt. It never

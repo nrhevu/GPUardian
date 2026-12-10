@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"reflect"
 	"strings"
@@ -256,6 +257,51 @@ func TestPruneLeases(t *testing.T) {
 		if _, found, _ := st.LeaseState(id); !found {
 			t.Fatalf("lease %s was forgotten early", id)
 		}
+	}
+}
+
+func TestCreateLeaseAtCapacityEvictsOnlyWhenItSucceeds(t *testing.T) {
+	st := testStore(t)
+	addTestLease(t, st, "lse_live", []int{0}, 10*time.Minute)
+	st.mu.Lock()
+	for i := 1; i < maxTotalLeaseRecords; i++ {
+		id := fmt.Sprintf("lse_ended_%d", i)
+		st.leases = append(st.leases, LeaseRecord{
+			ID: id, GroupID: "grp_" + id, Holder: "inferencenx", CreatedAt: leaseTestNow,
+			End: &LeaseEnd{At: leaseTestNow.Add(time.Duration(i) * time.Second), Reason: model.LeaseEndExpired, GPUs: []int{1}, ExpiresAt: leaseTestNow},
+		})
+	}
+	st.mu.Unlock()
+	const oldest = "lse_ended_1"
+	create := func(id string, gpu int) error {
+		record := LeaseRecord{ID: id, GroupID: "grp_" + id, Holder: "inferencenx", CreatedAt: leaseTestNow}
+		return st.CreateLease(record, []model.Reservation{{
+			ID: NewReservationID(), GroupID: record.GroupID, LeaseID: id, GPU: gpu, TokenHash: LeaseTokenHash(id),
+			Holder: record.Holder, CreatedAt: leaseTestNow, StartsAt: leaseTestNow, ExpiresAt: leaseTestNow.Add(time.Minute), Active: true,
+		}}, nil)
+	}
+	if err := create("lse_overlap", 0); err == nil {
+		t.Fatal("a lease on an already leased GPU was accepted")
+	}
+	states, err := st.LeaseStates()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, found, _ := st.LeaseState(oldest); !found || len(states) != maxTotalLeaseRecords {
+		t.Fatalf("a refused lease changed the records: oldest found=%v, records=%d, want %d", found, len(states), maxTotalLeaseRecords)
+	}
+	if err := create("lse_new", 1); err != nil {
+		t.Fatal(err)
+	}
+	states, err = st.LeaseStates()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, found, _ := st.LeaseState(oldest); found || len(states) != maxTotalLeaseRecords {
+		t.Fatalf("at capacity an accepted lease must replace the longest-ended one: oldest found=%v, records=%d", found, len(states))
+	}
+	if _, found, _ := st.LeaseState("lse_new"); !found {
+		t.Fatal("the accepted lease has no record")
 	}
 }
 
