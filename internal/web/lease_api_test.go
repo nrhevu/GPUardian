@@ -369,15 +369,20 @@ func TestCreateKeepsLeasePendingWhenNodeSendsServerError(t *testing.T) {
 
 // Only a 4xx that carries a lease code is the daemon refusing the lease. Any
 // other answer leaves open whether the node created it.
-func TestCreateKeepsLeasePendingWhenNodeSendsClientErrorWithoutLeaseCode(t *testing.T) {
+// A node that refuses a first create before any lease logic runs, such as on a
+// bad root key, cannot hold the lease, so the key is freed at once instead of
+// holding quota until the reconciler gives up on the node.
+func TestFirstCreateRefusedWithoutLeaseCodeFreesTheKey(t *testing.T) {
 	f := newLeaseFixture(t)
 	f.node.createFault = func(protocol.LeaseCreateArgs, *fakeLeaseNode) error {
 		return &NodeStatusError{Server: "node-a", Status: http.StatusUnauthorized, Message: "bad root key"}
 	}
-	got := wantStatus(t, f.do(http.MethodPost, "/api/leases", f.createBody("k", 1)), http.StatusAccepted, "")
-	if got["state"] != "pending" || f.openRows() != 1 {
-		t.Fatalf("lease = %v with %d open rows", got, f.openRows())
+	wantStatus(t, f.do(http.MethodPost, "/api/leases", f.createBody("k", 1)), http.StatusServiceUnavailable, "node_unavailable")
+	if f.openRows() != 0 {
+		t.Fatalf("%d open rows after the node refused the first create", f.openRows())
 	}
+	f.node.createFault = nil
+	wantStatus(t, f.do(http.MethodPost, "/api/leases", f.createBody("k", 1)), http.StatusCreated, "")
 }
 
 func TestRenewLease(t *testing.T) {

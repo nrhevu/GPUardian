@@ -207,6 +207,8 @@ func (f *leaseCreateFlights) do(id string, confirm func() leaseConfirmation) lea
 //	node answered                            the row follows the node's lease
 //	node refused, a 4xx with a lease code    the row is deleted so the key can be tried again
 //	never sent before, and never arrived     the row is deleted, nothing could have happened
+//	never sent before, and a 4xx without     the row is deleted: the node refused the request
+//	a lease code (a bad root key, say)       before any lease logic ran
 //	anything else                            the row stays pending; the caller repeats the call
 func (s *Server) confirmLease(ctx context.Context, record ServerRecord, id string, req createLeaseRequest) leaseConfirmation {
 	return s.leaseCreates.do(id, func() leaseConfirmation {
@@ -244,6 +246,9 @@ func (s *Server) confirmLease(ctx context.Context, record ServerRecord, id strin
 		case !sentBefore && NodeNotReached(err):
 			s.forgetPendingLease(ctx, id)
 			return leaseConfirmation{err: errNodeUnavailable("cannot reach node " + record.Name + ": " + boundedFleetError(err))}
+		case !sentBefore && errors.As(err, &statusErr) && statusErr.Status >= 400 && statusErr.Status < 500:
+			s.forgetPendingLease(ctx, id)
+			return leaseConfirmation{err: errNodeUnavailable("node " + record.Name + " refused the request: " + boundedFleetError(err))}
 		default:
 			return leaseConfirmation{row: row, pending: true}
 		}
