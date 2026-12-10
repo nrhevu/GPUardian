@@ -90,6 +90,16 @@ type createUserRequest struct {
 	Username string `json:"username"`
 	Password string `json:"password"`
 	Role     string `json:"role,omitempty"`
+	// AllowedNodes and GPUQuota are for role "service", which takes no password.
+	AllowedNodes []string `json:"allowed_nodes,omitempty"`
+	GPUQuota     int      `json:"gpu_quota,omitempty"`
+}
+
+type updateUserRequest struct {
+	Username     string    `json:"username"`
+	AllowedNodes *[]string `json:"allowed_nodes,omitempty"`
+	GPUQuota     *int      `json:"gpu_quota,omitempty"`
+	Disabled     *bool     `json:"disabled,omitempty"`
 }
 
 type deleteUserRequest struct {
@@ -134,7 +144,9 @@ const (
 	maxWebHTTPConnections        = 256
 	maxAuthenticatedRequests     = 64
 	maxAuthenticatedRequestsUser = 8
-	reservedAdminRequests        = 8
+	// A service account is one control plane acting for many runs.
+	maxAuthenticatedRequestsService = 24
+	reservedAdminRequests           = 8
 )
 
 type fleetSnapshotBudget struct {
@@ -277,6 +289,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/logout", s.requireBrowserSession(s.handleLogout))
 	mux.HandleFunc("/api/password", s.requireBrowserSession(s.handleChangePassword))
 	mux.HandleFunc("/api/users", s.requireBrowserAdmin(s.handleUsers))
+	mux.HandleFunc("/api/users/", s.requireBrowserAdmin(s.handleServiceAccountTokens))
 	mux.HandleFunc("/api/access-tokens", s.requireBrowserSession(s.handleAccessTokens))
 	mux.HandleFunc("/api/access-tokens/", s.requireBrowserSession(s.handleAccessTokens))
 	mux.HandleFunc("/api/keys", s.requireSession(s.handleKeys))
@@ -383,6 +396,10 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		if normalizeRole(req.Role) == RoleService {
+			s.createServiceAccount(w, req)
+			return
+		}
 		user, err := s.Users.Create(req.Username, req.Password, req.Role)
 		if err != nil {
 			if errors.Is(err, errPasswordWorkBusy) {
@@ -395,6 +412,13 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 		}
 		s.requestManagedKeySync()
 		writeJSON(w, http.StatusCreated, user)
+	case http.MethodPatch:
+		var req updateUserRequest
+		if err := decodeJSONBody(r, &req); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.updateServiceAccount(w, req)
 	case http.MethodDelete:
 		session, _ := currentSession(r)
 		var req deleteUserRequest

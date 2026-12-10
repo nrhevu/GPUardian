@@ -176,6 +176,9 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	session, ok := s.sessionUser(r)
+	if ok && refuseServiceAccount(w, session) {
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"authenticated":        ok,
 		"user":                 session.User,
@@ -238,6 +241,9 @@ func (s *Server) requireSession(next http.HandlerFunc) http.HandlerFunc {
 			writeJSONError(w, http.StatusUnauthorized, "authentication required")
 			return
 		}
+		if refuseServiceAccount(w, session) {
+			return
+		}
 		release, ok := s.acquireAuthenticatedRequest(session)
 		if !ok {
 			w.Header().Set("Retry-After", "1")
@@ -253,7 +259,10 @@ func (s *Server) requireBrowserSession(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		session, ok := s.browserSessionUser(r)
 		if !ok {
-			writeJSONError(w, http.StatusUnauthorized, "browser authentication required")
+			s.rejectUnauthenticatedBrowserCall(w, r)
+			return
+		}
+		if refuseServiceAccount(w, session) {
 			return
 		}
 		release, ok := s.acquireAuthenticatedRequest(session)
@@ -274,7 +283,11 @@ func (s *Server) acquireAuthenticatedRequest(session sessionInfo) (func(), bool)
 		s.activeUsers = make(map[string]int)
 	}
 	user := strings.ToLower(strings.TrimSpace(session.User))
-	if s.activeTotal >= maxAuthenticatedRequests || s.activeUsers[user] >= maxAuthenticatedRequestsUser {
+	perUser := maxAuthenticatedRequestsUser
+	if session.Role == RoleService {
+		perUser = maxAuthenticatedRequestsService
+	}
+	if s.activeTotal >= maxAuthenticatedRequests || s.activeUsers[user] >= perUser {
 		return nil, false
 	}
 	if session.Role != RoleAdmin && s.activeNonAdmin >= maxAuthenticatedRequests-reservedAdminRequests {
@@ -364,6 +377,29 @@ func (s *Server) browserSessionUser(r *http.Request) (sessionInfo, bool) {
 		return sessionInfo{}, false
 	}
 	return sessionInfo{User: user.Username, Role: user.Role, AuthMethod: "browser"}, true
+}
+
+// rejectUnauthenticatedBrowserCall answers a call to a browser-only endpoint
+// that carries no browser session. A service account's token gets the same 403
+// it gets everywhere else instead of a prompt to sign in.
+func (s *Server) rejectUnauthenticatedBrowserCall(w http.ResponseWriter, r *http.Request) {
+	if fields := strings.Fields(r.Header.Get("Authorization")); len(fields) == 2 && strings.EqualFold(fields[0], "Bearer") {
+		if token, ok := s.Users.AuthenticateAccessToken(fields[1]); ok && token.Role == RoleService {
+			refuseServiceAccount(w, sessionInfo{Role: RoleService})
+			return
+		}
+	}
+	writeJSONError(w, http.StatusUnauthorized, "browser authentication required")
+}
+
+// refuseServiceAccount answers 403 forbidden for a service account, which may
+// call only the lease API and the capacity read.
+func refuseServiceAccount(w http.ResponseWriter, session sessionInfo) bool {
+	if session.Role != RoleService {
+		return false
+	}
+	errForbidden("service accounts can use only the lease API and the capacity read").write(w)
+	return true
 }
 
 func requireAccessTokenScope(w http.ResponseWriter, r *http.Request, scope string) bool {

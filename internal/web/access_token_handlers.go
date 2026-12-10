@@ -21,7 +21,12 @@ func (s *Server) handleAccessTokens(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusNotFound, "not found")
 			return
 		}
-		if err := s.Users.RevokeAccessToken(session.User, rest); err != nil {
+		err := s.Users.RevokeAccessToken(session.User, rest)
+		if err != nil && session.Role == RoleAdmin {
+			// An admin can also revoke a service account's token by its ID.
+			err = s.Users.RevokeServiceAccessToken(rest)
+		}
+		if err != nil {
 			writeJSONError(w, http.StatusNotFound, err.Error())
 			return
 		}
