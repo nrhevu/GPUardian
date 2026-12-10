@@ -123,6 +123,31 @@ it gates `reservation_external_session_id` today.
   example `/sys/bus/pci/devices/<address>/unique_id`, if the kernel exposes
   it for these virtual functions.
 
+## Rolling the gateway back
+
+The lease build moves `history.db` to schema version 12, and an older gateway
+refuses a database with a newer schema. To roll back, restore `history.db`
+from the backup taken before the upgrade, and remove the service accounts from
+`users.json` first. An older gateway reads `role: service` as an ordinary
+user: it would give the account a `gk_` key, and the account's tokens would
+work on the endpoints for people.
+
+## Known limits
+
+- **Tombstones count toward the node's authorization cap.** A node keeps at
+  most 4096 authorizations, and an ended lease's workloads stay in that count
+  for 24 hours. A client that ends about a thousand leases of four workloads
+  each on one node within a day would make `gpuardian allow` fail for
+  everyone on that node until the oldest tombstones age out.
+- **Lease workloads produce no job events.** Job telemetry follows key
+  authorizations, and a lease has no key. A lease shows in history through
+  its reservations.
+- **A late node create can outlive a refusal.** The gateway can time out on
+  a create that the daemon is still running. If a replay of the same key then
+  gets a definite refusal, the gateway frees the key, and the earlier create
+  can still finish on the node. That lease is in no gateway record, so nothing
+  renews it, and it ends at its TTL, at most an hour later.
+
 ## Decisions taken in this draft
 
 Each one has a default in the contract. Each can change before the build.

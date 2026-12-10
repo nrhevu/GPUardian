@@ -25,14 +25,17 @@ Send the service account's access token as `Authorization: Bearer ga_…`.
 | `leases:read` | `GET /api/leases`, `GET /api/leases/{lease_id}` |
 | `nodes:read` | `GET /api/capacity` |
 
-A service account sees and changes only its own leases, and only on the nodes
-in its `allowed_nodes`. See [Service accounts](#service-accounts).
+A service account sees and changes only its own leases, and creates, renews,
+and adds workloads only on the nodes in its `allowed_nodes`. It can still read
+and end a lease on a node that has left `allowed_nodes`. See
+[Service accounts](#service-accounts).
 
 ## Conventions
 
 - Request and response bodies are JSON. A request body with an unknown field
   is rejected with `400 invalid_request`.
-- Times are RFC 3339 in UTC, for example `2026-12-10T08:15:00Z`.
+- Times are RFC 3339 in UTC at whole seconds, rounded down, for example
+  `2026-12-10T08:15:00Z`.
 - A node is named by its gateway server ID, `srv_…`. Every response that
   concerns a node carries both `node` (the ID) and `node_name`.
 - IDs: a lease is `lse_…`, a workload is `auth_…`.
@@ -75,11 +78,11 @@ in its `allowed_nodes`. See [Service accounts](#service-accounts).
 
 | State | Meaning | Next states |
 | --- | --- | --- |
-| `pending` | The gateway accepted the request and has not yet confirmed the GPUs with the node | `active`, `released`, `expired` |
+| `pending` | The gateway accepted the request and has not yet confirmed the GPUs with the node | `active`, `released`, `expired`, `revoked` |
 | `active` | The node holds the GPUs for this lease | `released`, `expired`, `revoked` |
 | `released` | The caller ended the lease with `DELETE` | none |
 | `expired` | `expires_at` passed without a renewal, or a `pending` lease was never confirmed | none |
-| `revoked` | A GPUardian admin ended the lease | none |
+| `revoked` | A GPUardian admin ended the lease, or deleted the service account | none |
 
 Only `active` holds GPUs. `released`, `expired`, and `revoked` are final, and
 the gateway keeps such leases for 30 days after `ended_at`.
@@ -150,6 +153,18 @@ Two requests with the same `idempotency_key` and the same body never create
 two leases, whether they run one after another or at the same time. A
 replayed request compares all fields of the body, including `workloads`.
 
+The gateway looks the key up before it checks the node:
+
+- A replay of a lease that is no longer `pending` is answered `200` from the
+  gateway's records, even when the node is unreachable or no longer in
+  `allowed_nodes`.
+- A replay of a `pending` lease asks the node again. Identical requests that
+  arrive together share one call to the node.
+- A key is free to use again only after the node refused the request (`409`
+  `insufficient_gpus` and the other node refusals), or after a first attempt
+  that could not reach the node (`503 node_unavailable`). After any other
+  failure the lease stays `pending` and the answer is `202`.
+
 ## Renew a lease
 
 `POST /api/leases/{lease_id}/renew`
@@ -166,6 +181,7 @@ current `expires_at` stays.
 | Status | When | Body |
 | --- | --- | --- |
 | `200 OK` | The lease is `active` | The lease object with the new `expires_at` |
+| `403 Forbidden` | The node is no longer in the account's `allowed_nodes` | Error `node_not_allowed` |
 | `409 Conflict` | The lease is `pending` | Error `lease_pending` |
 | `410 Gone` | The lease is `released`, `expired`, or `revoked` | Error `lease_ended`, with `state` and `end_reason` |
 
@@ -210,6 +226,7 @@ Podman only, otherwise null), and `created_at`.
 | --- | --- | --- |
 | `201 Created` | The workload was added | The workload object |
 | `200 OK` | The lease already has a workload with the same `runtime`, `owner`, and resolved container | That workload object |
+| `403 Forbidden` | The node is no longer in the account's `allowed_nodes` | Error `node_not_allowed` |
 | `409 Conflict` | The lease already has 4 workloads | Error `workload_limit` |
 | `409 Conflict` | The lease is `pending` | Error `lease_pending` |
 | `410 Gone` | The lease has ended | Error `lease_ended` |
@@ -319,6 +336,9 @@ A service account:
 - cannot use the endpoints for reservations by index, authorizations, keys,
   or history.
 
+Deleting a node from GPUardian removes it from every service account's
+`allowed_nodes`. Deleting a service account revokes its open leases.
+
 To rotate a token, an admin creates a second token for the account, the
 operator puts it in place of the old one, and the admin revokes the old token
 with `DELETE /api/access-tokens/{id}`. Both tokens work until the old one is
@@ -342,5 +362,6 @@ revoked.
 | 422 | `node_unsupported` | | The node's daemon lacks the `lease_v1` capability |
 | 422 | `container_not_found` | | The rootless Podman container does not exist for `owner` |
 | 429 | `rate_limited` | | Too many requests. Wait for the `Retry-After` header's seconds |
+| 500 | `internal_error` | | The gateway failed. The message says nothing more |
 | 503 | `node_unavailable` | | The gateway cannot reach the node, or the node is archived |
 | 503 | `lookup_busy` | | A rootless Podman lookup for the same `owner` is running. Wait for `Retry-After` |
