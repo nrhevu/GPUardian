@@ -51,6 +51,10 @@ revoked without changing the account password.
 - `history_summary()`, `history_search()`, `history_session()`, and
   `history_session_jobs()`
 
+- Leases, for service accounts (see `docs/LEASE-API.md`): `create_lease()`,
+  `renew_lease()`, `end_lease()`, `add_lease_workload()`, `get_lease()`,
+  `list_leases()`, and `capacity()`
+
 The gateway enforces the token scopes and the account's role. SDK requests do
 not gain broader access than the same account has in the web UI.
 
@@ -107,6 +111,26 @@ fetching further `--cursor` pages. `fleet --compact` omits per-node tokens,
 soft claims, leases, bypasses, and ps rows. A `--node` value that is a
 gateway-generated node ID (`srv_` + 16 hex characters) is used directly
 without first listing nodes.
+
+Lease commands take the node's server ID (`srv_...`), not its name:
+
+```bash
+gpuardian-sdk capacity
+gpuardian-sdk lease create --node srv_xxx --gpu-count 2 --ttl-seconds 600 \
+  --purpose "run 42" --idempotency-key run42:1 --workload docker:trainer
+gpuardian-sdk lease add-workload --id lse_xxx --runtime podman --container c --owner alice
+gpuardian-sdk lease renew --id lse_xxx --ttl-seconds 600
+gpuardian-sdk lease get --id lse_xxx
+gpuardian-sdk lease list --state active
+gpuardian-sdk lease end --id lse_xxx
+```
+
+`create_lease()` returns a `LeaseCreateResult` with `status` (201 created, 200
+idempotent replay, 202 pending) and `lease`. The SDK never retries it: repeat
+the same request with the same `idempotency_key` yourself. `lease create`
+prints the lease and writes the HTTP status to stderr. A `GpuardianError`
+carries `code`, `fields` (the code's extra body fields), and `retry_after`
+(seconds, from the `Retry-After` header on 429 and `lookup_busy`).
 
 All successful commands write formatted JSON to stdout. Errors go to stderr
 and return a non-zero exit status. Use `--insecure` only for a trusted test

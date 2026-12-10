@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Iterable
 from urllib.parse import quote
 
 import httpx
@@ -12,7 +13,11 @@ class GpuardianError(Exception):
     """Raised when the gateway returns an error response.
 
     ``status_code`` and ``detail`` carry the HTTP status and the gateway's
-    ``error`` message when the failure came from an HTTP response.
+    ``error`` message when the failure came from an HTTP response. ``code`` is
+    the machine-readable ``code`` of the error body (for example
+    ``insufficient_gpus``), ``fields`` holds the code's extra body fields (for
+    example ``requested``, ``free`` and ``next_free_at``), and ``retry_after``
+    is the ``Retry-After`` header in seconds, or None when absent.
     """
 
     def __init__(
@@ -21,10 +26,42 @@ class GpuardianError(Exception):
         *,
         status_code: int | None = None,
         detail: str | None = None,
+        code: str | None = None,
+        fields: dict[str, Any] | None = None,
+        retry_after: float | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.detail = detail
+        self.code = code
+        self.fields = fields or {}
+        self.retry_after = retry_after
+
+
+@dataclass(frozen=True)
+class LeaseCreateResult:
+    """Outcome of ``create_lease``.
+
+    ``status`` is the HTTP status: 201 for a new lease, 200 for an idempotent
+    replay of an existing one, 202 when the node has not confirmed yet (the
+    lease is ``pending``; repeat the same request to learn the outcome).
+    ``lease`` is the decoded lease object.
+    """
+
+    status: int
+    lease: dict[str, Any]
+
+    @property
+    def created(self) -> bool:
+        return self.status == 201
+
+    @property
+    def replayed(self) -> bool:
+        return self.status == 200
+
+    @property
+    def pending(self) -> bool:
+        return self.status == 202
 
 
 class GpuardianClient:
@@ -81,21 +118,39 @@ class GpuardianClient:
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
     ) -> Any:
+        return self._send(method, path, params=params, json_body=json_body)[1]
+
+    def _send(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+    ) -> tuple[int, Any]:
         resp = self._client.request(
             method,
             path,
             params=_drop_none(params) if params else None,
             json=json_body,
         )
+        code, fields = _error_code_and_fields(resp)
+        retry_after = _retry_after(resp)
         if resp.status_code == 401:
             raise GpuardianError(
-                "access token is invalid, expired, or revoked", status_code=401
+                "access token is invalid, expired, or revoked",
+                status_code=401,
+                code=code,
+                fields=fields,
             )
         if resp.status_code == 429:
             retry = resp.headers.get("Retry-After")
             raise GpuardianError(
                 f"rate-limited ({path}), retry after {retry}s" if retry else f"rate-limited ({path})",
                 status_code=429,
+                code=code,
+                fields=fields,
+                retry_after=retry_after,
             )
         if resp.status_code >= 400:
             detail = _error_detail(resp)
@@ -103,10 +158,13 @@ class GpuardianClient:
                 f"HTTP {resp.status_code} {method} {path}: {detail}",
                 status_code=resp.status_code,
                 detail=detail,
+                code=code,
+                fields=fields,
+                retry_after=retry_after,
             )
         if resp.status_code == 204 or not resp.content:
-            return None
-        return resp.json()
+            return resp.status_code, None
+        return resp.status_code, resp.json()
 
     # ------------------------------------------------------------------
     # Servers / fleet
@@ -169,6 +227,106 @@ class GpuardianClient:
             f"/api/servers/{quote(server_id, safe='')}/revoke",
             json_body={"id": id},
         )
+
+    # ------------------------------------------------------------------
+    # Leases
+    # ------------------------------------------------------------------
+
+    def create_lease(
+        self,
+        node: str,
+        gpu_count: int,
+        ttl_seconds: int,
+        purpose: str,
+        idempotency_key: str,
+        gpu_model: str | None = None,
+        ref_url: str | None = None,
+        workloads: list[dict[str, str]] | None = None,
+    ) -> LeaseCreateResult:
+        """POST /api/leases — lease ``gpu_count`` GPUs on ``node``.
+
+        Never retried by the SDK; the caller owns ``idempotency_key`` and
+        repeats the same request itself, for example after a 202.
+        """
+        body: dict[str, Any] = {
+            "node": node,
+            "gpu_count": gpu_count,
+            "ttl_seconds": ttl_seconds,
+            "purpose": purpose,
+            "idempotency_key": idempotency_key,
+        }
+        if gpu_model is not None:
+            body["gpu_model"] = gpu_model
+        if ref_url is not None:
+            body["ref_url"] = ref_url
+        if workloads is not None:
+            body["workloads"] = workloads
+        status, lease = self._send("POST", "/api/leases", json_body=body)
+        return LeaseCreateResult(status=status, lease=lease)
+
+    def renew_lease(self, lease_id: str, ttl_seconds: int) -> dict[str, Any]:
+        """POST /api/leases/{id}/renew — extend an active lease."""
+        return self._request(
+            "POST",
+            f"/api/leases/{quote(lease_id, safe='')}/renew",
+            json_body={"ttl_seconds": ttl_seconds},
+        )
+
+    def end_lease(self, lease_id: str) -> None:
+        """DELETE /api/leases/{id} — end a lease (204, also when already ended)."""
+        self._request("DELETE", f"/api/leases/{quote(lease_id, safe='')}")
+
+    def add_lease_workload(
+        self,
+        lease_id: str,
+        runtime: str,
+        container: str,
+        owner: str | None = None,
+    ) -> dict[str, Any]:
+        """POST /api/leases/{id}/workloads — authorize a container on a lease."""
+        body: dict[str, Any] = {"runtime": runtime, "container": container}
+        if owner is not None:
+            body["owner"] = owner
+        return self._request(
+            "POST",
+            f"/api/leases/{quote(lease_id, safe='')}/workloads",
+            json_body=body,
+        )
+
+    def get_lease(self, lease_id: str) -> dict[str, Any]:
+        """GET /api/leases/{id} — read one lease."""
+        return self._request("GET", f"/api/leases/{quote(lease_id, safe='')}")
+
+    def list_leases(
+        self,
+        state: str | Iterable[str] | None = None,
+        node: str | None = None,
+        idempotency_key: str | None = None,
+        limit: int | None = None,
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
+        """GET /api/leases — the account's leases, newest first.
+
+        ``state`` is one state or several (sent comma-separated); omit it for
+        the gateway default, ``pending,active``.
+        """
+        if state is not None and not isinstance(state, str):
+            state = ",".join(state)
+        return self._request(
+            "GET",
+            "/api/leases",
+            params={
+                "state": state,
+                "node": node,
+                "idempotency_key": idempotency_key,
+                "limit": limit,
+                "cursor": cursor,
+            },
+        )
+
+    def capacity(self, node: str | None = None) -> dict[str, Any]:
+        """GET /api/capacity — free GPUs per node and model."""
+        return self._request("GET", "/api/capacity", params={"node": node})
 
     # ------------------------------------------------------------------
     # Keys
@@ -347,3 +505,31 @@ def _error_detail(resp: httpx.Response) -> str:
         return str(body)
     except Exception:
         return resp.text[:200] if resp.text else ""
+
+
+def _error_body(resp: httpx.Response) -> dict[str, Any]:
+    try:
+        body = resp.json()
+    except Exception:
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+def _error_code_and_fields(resp: httpx.Response) -> tuple[str | None, dict[str, Any]]:
+    if resp.status_code < 400:
+        return None, {}
+    body = _error_body(resp)
+    code = body.get("code")
+    fields = {k: v for k, v in body.items() if k not in ("error", "code")}
+    return (code if isinstance(code, str) else None), fields
+
+
+def _retry_after(resp: httpx.Response) -> float | None:
+    value = resp.headers.get("Retry-After")
+    if value is None:
+        return None
+    try:
+        seconds = float(value.strip())
+    except ValueError:
+        return None
+    return seconds if seconds >= 0 else None
