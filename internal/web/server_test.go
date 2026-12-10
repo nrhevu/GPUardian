@@ -21,6 +21,7 @@ import (
 )
 
 type cacheTestNodeClient struct {
+	noLeaseNode
 	mu        sync.Mutex
 	snapshots int
 	started   chan struct{}
