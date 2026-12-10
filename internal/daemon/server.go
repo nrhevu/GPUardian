@@ -70,18 +70,23 @@ type Server struct {
 	devicesReadAt        time.Time
 	devicesReadRows      map[int]gpusmi.DeviceInfo
 	devicesReadErr       error
-	Telemetry            *telemetry.Outbox
-	telemetryWriteMu     sync.Mutex
-	telemetryGapFrom     time.Time
-	telemetryJobsMu      sync.Mutex
-	observedJobs         map[string]*observedTelemetryJob
-	runJobs              map[string]telemetry.JobEvent
-	dockerResolveOnce    sync.Once
-	dockerResolveSlots   chan struct{}
-	podmanLookupMu       sync.Mutex
-	podmanLookups        map[int]bool
-	nodeHTTPOnce         sync.Once
-	nodeHTTPSlots        chan struct{}
+	gpuPlacementMu       sync.Mutex
+	gpuPlacements        map[string]gpuPlacement
+	// sysfsRoot is where gpuDevices reads PCI device placement. Empty means
+	// /sys; tests point it at a fixture tree.
+	sysfsRoot          string
+	Telemetry          *telemetry.Outbox
+	telemetryWriteMu   sync.Mutex
+	telemetryGapFrom   time.Time
+	telemetryJobsMu    sync.Mutex
+	observedJobs       map[string]*observedTelemetryJob
+	runJobs            map[string]telemetry.JobEvent
+	dockerResolveOnce  sync.Once
+	dockerResolveSlots chan struct{}
+	podmanLookupMu     sync.Mutex
+	podmanLookups      map[int]bool
+	nodeHTTPOnce       sync.Once
+	nodeHTTPSlots      chan struct{}
 	// allowUnsafeCgroupFallback exists only so tests can run without a cgroup v2
 	// mount. Production servers leave it false and fail closed if a process
 	// cannot be born directly into its managed cgroup.

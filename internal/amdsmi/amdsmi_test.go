@@ -127,6 +127,7 @@ func TestParseDeviceJSONModelFromNestedFields(t *testing.T) {
 		"gpu_data": [
 			{
 				"gpu": 0,
+				"bus": {"bdf": "0000:75:00.0"},
 				"asic": {"market_name": "AMD Instinct MI350X VF"},
 				"vbios": {"name": "AMD MI350X", "part_number": "113-M350-01-1K1-010C"},
 				"board": {"model_number": "N/A"}
@@ -150,6 +151,9 @@ func TestParseDeviceJSONModelFromNestedFields(t *testing.T) {
 	}
 	if d := devices[1]; d.Model != "AMD MI350X" {
 		t.Fatalf("gpu 1 model = %q, want %q (vbios.name fallback)", d.Model, "AMD MI350X")
+	}
+	if devices[0].PCIBusID != "0000:75:00.0" || devices[1].PCIBusID != "" {
+		t.Fatalf("pci bus ids = %q, %q; want bus.bdf and empty", devices[0].PCIBusID, devices[1].PCIBusID)
 	}
 }
 

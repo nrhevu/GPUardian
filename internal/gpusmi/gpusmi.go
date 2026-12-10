@@ -10,6 +10,10 @@ package gpusmi
 
 import (
 	"context"
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -39,6 +43,28 @@ type DeviceInfo struct {
 	Vendor string
 	Model  string
 	UUID   string
+	// PCIBusID is the GPU's PCI address as sysfs spells it, for example
+	// "0000:75:00.0". Providers pass their tool's value through
+	// NormalizePCIBusID, so it is empty or safe to use as a sysfs path element.
+	PCIBusID string
+}
+
+var pciBusID = regexp.MustCompile(`^([0-9a-f]{1,8}):([0-9a-f]{2}:[0-9a-f]{2}\.[0-7])$`)
+
+// NormalizePCIBusID returns a vendor tool's PCI address as sysfs spells it:
+// lowercase, with the domain padded to four digits. nvidia-smi prints an
+// eight-digit domain ("00000000:65:00.0"). It returns "" for anything that is
+// not a PCI address.
+func NormalizePCIBusID(value string) string {
+	match := pciBusID.FindStringSubmatch(strings.ToLower(strings.TrimSpace(value)))
+	if match == nil {
+		return ""
+	}
+	domain, err := strconv.ParseUint(match[1], 16, 32)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%04x:%s", domain, match[2])
 }
 
 // DeviceProvider reports static device identity keyed by GPU index. It is

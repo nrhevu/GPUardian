@@ -26,7 +26,7 @@ func (s *Server) Snapshot(ctx context.Context, now time.Time) (model.NodeSnapsho
 			metricsByGPU[idsMetric.GPU] = idsMetric
 		}
 	}
-	devicesByGPU, _ := s.devicesForRead(ctx)
+	devicesByGPU, _ := s.gpuDevices(ctx)
 	hostname, _ := os.Hostname()
 
 	ids := map[int]bool{}
@@ -82,6 +82,9 @@ func (s *Server) Snapshot(ctx context.Context, now time.Time) (model.NodeSnapsho
 			item.Vendor = info.Vendor
 			item.Model = info.Model
 			item.UUID = info.UUID
+			item.PCIBusID = info.PCIBusID
+			item.RenderNode = info.RenderNode
+			item.NUMANode = info.NUMANode
 		}
 		if reservation, ok := activeReservationByGPU[gpu]; ok {
 			item.State = "reserved"

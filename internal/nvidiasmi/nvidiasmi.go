@@ -297,9 +297,9 @@ func (p CLIProvider) Metrics(ctx context.Context) ([]model.GPUMetric, error) {
 	return ParseMetricCSV(out)
 }
 
-// Devices reports static device identity (vendor/model/UUID) keyed by GPU
-// index. It is best-effort: any failure returns an empty map so the snapshot
-// simply omits the vendor/model/UUID fields rather than failing.
+// Devices reports static device identity (vendor/model/UUID/PCI address) keyed
+// by GPU index. It is best-effort: any failure returns an empty map so the
+// snapshot simply omits those fields rather than failing.
 func (p CLIProvider) Devices(ctx context.Context) (map[int]gpusmi.DeviceInfo, error) {
 	timeout := p.Timeout
 	if timeout <= 0 {
@@ -311,7 +311,7 @@ func (p CLIProvider) Devices(ctx context.Context) (map[int]gpusmi.DeviceInfo, er
 	if command == "" {
 		command = "nvidia-smi"
 	}
-	out, err := p.output(ctx, command, "--query-gpu=index,name,uuid", "--format=csv,noheader,nounits")
+	out, err := p.output(ctx, command, "--query-gpu=index,name,uuid,pci.bus_id", "--format=csv,noheader,nounits")
 	if err != nil {
 		return nil, err
 	}
@@ -446,7 +446,7 @@ func ParseMetricCSV(data []byte) ([]model.GPUMetric, error) {
 	return metrics, nil
 }
 
-// ParseDeviceCSV parses `nvidia-smi --query-gpu=index,name,uuid
+// ParseDeviceCSV parses `nvidia-smi --query-gpu=index,name,uuid,pci.bus_id
 // --format=csv,noheader,nounits` output into a GPU index -> DeviceInfo map.
 func ParseDeviceCSV(data []byte) (map[int]gpusmi.DeviceInfo, error) {
 	rows, err := parseCSVRows(data, maxGPUIndex+1)
@@ -476,6 +476,9 @@ func ParseDeviceCSV(data []byte) (map[int]gpusmi.DeviceInfo, error) {
 			if uuid := strings.TrimSpace(row[2]); uuid != "" && uuid != "N/A" {
 				info.UUID = uuid
 			}
+		}
+		if len(row) >= 4 {
+			info.PCIBusID = gpusmi.NormalizePCIBusID(row[3])
 		}
 		out[gpu] = info
 	}
