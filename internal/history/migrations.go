@@ -410,3 +410,10 @@ CREATE INDEX IF NOT EXISTS leases_account_created_idx ON leases(account, created
 CREATE INDEX IF NOT EXISTS leases_open_idx ON leases(node) WHERE state IN ('pending','active');
 CREATE INDEX IF NOT EXISTS leases_ended_idx ON leases(ended_at_ms) WHERE ended_at_ms IS NOT NULL;
 `
+
+// Every lease stored before create_sent existed was sent to its node right
+// after it was stored, so each one counts as sent.
+const migrationV12 = `
+ALTER TABLE leases ADD COLUMN create_sent INTEGER NOT NULL DEFAULT 0;
+UPDATE leases SET create_sent=1;
+`

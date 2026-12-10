@@ -352,7 +352,7 @@ func TestLeaseMigrationUpgradesExistingDatabase(t *testing.T) {
 	if _, err := store.DB().Exec("DROP TABLE leases"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.DB().Exec("DELETE FROM schema_migrations WHERE version=11"); err != nil {
+	if _, err := store.DB().Exec("DELETE FROM schema_migrations WHERE version>=11"); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Close(); err != nil {
@@ -369,6 +369,49 @@ func TestLeaseMigrationUpgradesExistingDatabase(t *testing.T) {
 	var applied int
 	if err := store.DB().QueryRow("SELECT COUNT(*) FROM schema_migrations WHERE version=11").Scan(&applied); err != nil || applied != 1 {
 		t.Fatalf("migration v11 recorded %d times, err=%v", applied, err)
+	}
+}
+
+// A database from before create_sent holds leases the old gateway sent to their
+// node right after storing them. None of them may look unsent.
+func TestCreateSentMigrationMarksExistingLeasesSent(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "history.db")
+	store, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateLease(ctx, newLeaseRow("lse_old", "svc", "k", "h", 1, time.Now()), 4); err != nil {
+		t.Fatal(err)
+	}
+	for _, statement := range []string{"ALTER TABLE leases DROP COLUMN create_sent", "DELETE FROM schema_migrations WHERE version=12"} {
+		if _, err := store.DB().Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if row, _, err := store.Lease(ctx, "", "lse_old"); err != nil || !row.CreateSent {
+		t.Fatalf("lease from before the migration: create_sent = %v, err = %v", row.CreateSent, err)
+	}
+	if _, err := store.CreateLease(ctx, newLeaseRow("lse_new", "svc", "k2", "h", 1, time.Now()), 4); err != nil {
+		t.Fatal(err)
+	}
+	if row, _, err := store.Lease(ctx, "", "lse_new"); err != nil || row.CreateSent {
+		t.Fatalf("lease stored after the migration: create_sent = %v, err = %v", row.CreateSent, err)
+	}
+	sent, err := store.UpdateLease(ctx, "lse_new", func(row *LeaseRow) error { row.CreateSent = true; return nil })
+	if err != nil || !sent.CreateSent {
+		t.Fatalf("UpdateLease = %+v, %v", sent, err)
+	}
+	if row, _, _ := store.Lease(ctx, "", "lse_new"); !row.CreateSent {
+		t.Fatal("create_sent did not persist")
 	}
 }
 

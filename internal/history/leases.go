@@ -83,6 +83,10 @@ type LeaseRow struct {
 	NextReservationAt *time.Time
 	EndedAt           *time.Time
 	EndReason         string
+	// CreateSent is set before the gateway first sends the create to the
+	// node. From then on the node may hold the lease, so only a refusal the
+	// node sends proves the row can be dropped.
+	CreateSent bool
 }
 
 // MoveTo changes the state along the transition table. A move into a final
@@ -172,10 +176,10 @@ func (s *Store) CreateLease(ctx context.Context, row LeaseRow, quota int) (Lease
 		return LeaseCreateResult{}, err
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO leases(lease_id,account,node,idempotency_key,request_hash,state,gpu_count,gpu_model,gpus,workloads,
-		purpose,ref_url,created_at_ms,expires_at_ms,next_reservation_at_ms,ended_at_ms,end_reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		purpose,ref_url,created_at_ms,expires_at_ms,next_reservation_at_ms,ended_at_ms,end_reason,create_sent) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		row.ID, row.Account, row.Node, row.IdempotencyKey, row.RequestHash, string(row.State), row.GPUCount, row.GPUModel, gpus, workloads,
 		row.Purpose, row.RefURL, millis(row.CreatedAt), nullableMillis(row.ExpiresAt), nullableMillis(row.NextReservationAt),
-		nullableMillis(row.EndedAt), row.EndReason)
+		nullableMillis(row.EndedAt), row.EndReason, row.CreateSent)
 	if err != nil {
 		return LeaseCreateResult{}, err
 	}
@@ -219,9 +223,9 @@ func (s *Store) UpdateLease(ctx context.Context, id string, update func(*LeaseRo
 	if err != nil {
 		return stored, err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE leases SET state=?,gpus=?,workloads=?,expires_at_ms=?,next_reservation_at_ms=?,ended_at_ms=?,end_reason=? WHERE lease_id=?`,
+	if _, err := tx.ExecContext(ctx, `UPDATE leases SET state=?,gpus=?,workloads=?,expires_at_ms=?,next_reservation_at_ms=?,ended_at_ms=?,end_reason=?,create_sent=? WHERE lease_id=?`,
 		string(row.State), gpus, workloads, nullableMillis(row.ExpiresAt), nullableMillis(row.NextReservationAt),
-		nullableMillis(row.EndedAt), row.EndReason, id); err != nil {
+		nullableMillis(row.EndedAt), row.EndReason, row.CreateSent, id); err != nil {
 		return stored, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -343,7 +347,7 @@ func (s *Store) LeaseRefURLs(ctx context.Context, ids []string) (map[string]stri
 }
 
 const leaseSelect = `SELECT lease_id,account,node,idempotency_key,request_hash,state,gpu_count,gpu_model,gpus,workloads,purpose,ref_url,
-	created_at_ms,expires_at_ms,next_reservation_at_ms,ended_at_ms,end_reason FROM leases`
+	created_at_ms,expires_at_ms,next_reservation_at_ms,ended_at_ms,end_reason,create_sent FROM leases`
 
 func (s *Store) queryLeases(ctx context.Context, query string, args ...any) ([]LeaseRow, error) {
 	rows, err := s.db.QueryContext(ctx, query, args...)
@@ -370,7 +374,7 @@ func scanLease(scanner rowScanner) (LeaseRow, error) {
 	var created int64
 	var expires, next, ended sql.NullInt64
 	if err := scanner.Scan(&row.ID, &row.Account, &row.Node, &row.IdempotencyKey, &row.RequestHash, &state, &row.GPUCount, &row.GPUModel,
-		&gpus, &workloads, &row.Purpose, &row.RefURL, &created, &expires, &next, &ended, &row.EndReason); err != nil {
+		&gpus, &workloads, &row.Purpose, &row.RefURL, &created, &expires, &next, &ended, &row.EndReason, &row.CreateSent); err != nil {
 		return LeaseRow{}, err
 	}
 	row.State = LeaseState(state)
