@@ -161,7 +161,7 @@ func TestParseMetricCSV_UtilizationClamped(t *testing.T) {
 }
 
 func TestParseDeviceCSV(t *testing.T) {
-	data := []byte("0, NVIDIA H100 80GB HBM3, GPU-aaa\n1, NVIDIA A100-SXM4-40GB, GPU-bbb\n")
+	data := []byte("0, NVIDIA H100 80GB HBM3, GPU-aaa, 00000000:65:00.0\n1, NVIDIA A100-SXM4-40GB, GPU-bbb\n")
 	got, err := ParseDeviceCSV(data)
 	if err != nil {
 		t.Fatalf("ParseDeviceCSV: %v", err)
@@ -178,10 +178,13 @@ func TestParseDeviceCSV(t *testing.T) {
 	if got[0].UUID != "GPU-aaa" {
 		t.Errorf("device 0 uuid: %q", got[0].UUID)
 	}
+	if got[0].PCIBusID != "0000:65:00.0" || got[1].PCIBusID != "" {
+		t.Errorf("pci bus ids = %q, %q; want sysfs form and empty", got[0].PCIBusID, got[1].PCIBusID)
+	}
 }
 
 func TestParseDeviceCSV_NAFieldsEmpty(t *testing.T) {
-	data := []byte("0, N/A, N/A\n")
+	data := []byte("0, N/A, N/A, N/A\n")
 	got, err := ParseDeviceCSV(data)
 	if err != nil {
 		t.Fatalf("ParseDeviceCSV: %v", err)
@@ -189,8 +192,8 @@ func TestParseDeviceCSV_NAFieldsEmpty(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("got %d devices, want 1", len(got))
 	}
-	if got[0].Model != "" || got[0].UUID != "" {
-		t.Errorf("expected empty model/uuid for N/A, got %+v", got[0])
+	if got[0].Model != "" || got[0].UUID != "" || got[0].PCIBusID != "" {
+		t.Errorf("expected empty model/uuid/pci for N/A, got %+v", got[0])
 	}
 	if got[0].Vendor != "nvidia" {
 		t.Errorf("vendor should still be nvidia, got %q", got[0].Vendor)

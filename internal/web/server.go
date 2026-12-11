@@ -64,6 +64,9 @@ type Server struct {
 	nodeInfo            map[string]nodeInfoEntry
 	reconcileMu         sync.Mutex
 	reconcileSeen       map[string]reconcileState
+	leaseLimiter        *leaseRateLimiter
+	leaseNudge          chan struct{}
+	leaseCreates        leaseCreateFlights
 }
 
 type reconcileState struct {
@@ -90,6 +93,16 @@ type createUserRequest struct {
 	Username string `json:"username"`
 	Password string `json:"password"`
 	Role     string `json:"role,omitempty"`
+	// AllowedNodes and GPUQuota are for role "service", which takes no password.
+	AllowedNodes []string `json:"allowed_nodes,omitempty"`
+	GPUQuota     int      `json:"gpu_quota,omitempty"`
+}
+
+type updateUserRequest struct {
+	Username     string    `json:"username"`
+	AllowedNodes *[]string `json:"allowed_nodes,omitempty"`
+	GPUQuota     *int      `json:"gpu_quota,omitempty"`
+	Disabled     *bool     `json:"disabled,omitempty"`
 }
 
 type deleteUserRequest struct {
@@ -134,7 +147,9 @@ const (
 	maxWebHTTPConnections        = 256
 	maxAuthenticatedRequests     = 64
 	maxAuthenticatedRequestsUser = 8
-	reservedAdminRequests        = 8
+	// A service account is one control plane acting for many runs.
+	maxAuthenticatedRequestsService = 24
+	reservedAdminRequests           = 8
 )
 
 type fleetSnapshotBudget struct {
@@ -153,6 +168,9 @@ type serverSnapshot struct {
 	// failed with Error.
 	Stale      bool      `json:"stale,omitempty"`
 	SnapshotAt time.Time `json:"snapshot_at,omitzero"`
+	// LeaseRefs maps the lease_id of a reservation in Snapshot to the
+	// https ref_url its lease was created with, for leases that have one.
+	LeaseRefs map[string]string `json:"lease_refs,omitempty"`
 }
 
 type lastNodeSnapshot struct {
@@ -178,6 +196,8 @@ func New(cfg config.Config) *Server {
 		managedKeySync: make(chan struct{}, 1),
 		managedKeyNode: make(map[string]managedKeyNodeState),
 		events:         newFleetEvents(),
+		leaseLimiter:   newLeaseRateLimiter(leaseRequestsPerMin, leaseRatePeriod),
+		leaseNudge:     make(chan struct{}, 1),
 	}
 }
 
@@ -226,6 +246,7 @@ func (s *Server) Run(ctx context.Context) error {
 	go s.runHistoryCollector(ctx)
 	go s.runHistoryRetention(ctx)
 	go s.runManagedKeySync(ctx)
+	go s.runLeaseReconciler(ctx)
 	httpServer := &http.Server{
 		Addr:              s.Cfg.WebAddr,
 		Handler:           s.routes(),
@@ -277,6 +298,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/logout", s.requireBrowserSession(s.handleLogout))
 	mux.HandleFunc("/api/password", s.requireBrowserSession(s.handleChangePassword))
 	mux.HandleFunc("/api/users", s.requireBrowserAdmin(s.handleUsers))
+	mux.HandleFunc("/api/users/", s.requireBrowserAdmin(s.handleServiceAccountTokens))
 	mux.HandleFunc("/api/access-tokens", s.requireBrowserSession(s.handleAccessTokens))
 	mux.HandleFunc("/api/access-tokens/", s.requireBrowserSession(s.handleAccessTokens))
 	mux.HandleFunc("/api/keys", s.requireSession(s.handleKeys))
@@ -285,6 +307,9 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/servers/", s.requireSession(s.handleServerAction))
 	mux.HandleFunc("/api/node-layout", s.requireSession(s.handleNodeLayout))
 	mux.HandleFunc("/api/fleet/snapshot", s.requireSession(s.handleFleetSnapshot))
+	mux.HandleFunc("/api/leases", s.handleLeases)
+	mux.HandleFunc("/api/leases/", s.handleLeases)
+	mux.HandleFunc("/api/capacity", s.handleCapacity)
 	mux.HandleFunc("/api/events", s.handleEvents)
 	mux.HandleFunc("/api/history/summary", s.requireSession(s.handleHistorySummary))
 	mux.HandleFunc("/api/history/search", s.requireSession(s.handleHistorySearch))
@@ -383,6 +408,10 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		if normalizeRole(req.Role) == RoleService {
+			s.createServiceAccount(w, req)
+			return
+		}
 		user, err := s.Users.Create(req.Username, req.Password, req.Role)
 		if err != nil {
 			if errors.Is(err, errPasswordWorkBusy) {
@@ -395,6 +424,13 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 		}
 		s.requestManagedKeySync()
 		writeJSON(w, http.StatusCreated, user)
+	case http.MethodPatch:
+		var req updateUserRequest
+		if err := decodeJSONBody(r, &req); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.updateServiceAccount(w, req)
 	case http.MethodDelete:
 		session, _ := currentSession(r)
 		var req deleteUserRequest
@@ -406,9 +442,13 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, "cannot delete the current user")
 			return
 		}
+		doomed, found, _ := s.Users.Get(req.Username)
 		if err := s.Users.Delete(req.Username); err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
+		}
+		if found && doomed.Role == RoleService {
+			s.endAccountLeases(r.Context(), doomed.Username)
 		}
 		s.requestManagedKeySync()
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -614,6 +654,10 @@ func (s *Server) handleServerAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.clearFleetCache()
+		if err := s.Users.RemoveAllowedNode(id); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "the server was deleted, but removing it from service accounts failed: "+err.Error())
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]string{"deleted": id})
 	case action == "reservations" && r.Method == http.MethodPost:
 		var args protocol.RegisterArgs
@@ -778,6 +822,8 @@ func (s *Server) handleServerAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.clearFleetCache()
+		// The group may be a lease; the node has ended it as revoked.
+		s.nudgeLeaseReconciler()
 		writeJSON(w, http.StatusOK, result)
 	default:
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -823,6 +869,7 @@ func (s *Server) handleFleetSnapshot(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("compact") == "1" {
 		out = compactFleetSnapshot(out)
 	}
+	out = s.withLeaseRefs(r.Context(), out)
 	writeJSON(w, http.StatusOK, out)
 }
 

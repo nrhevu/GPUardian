@@ -79,6 +79,7 @@ type Reservation struct {
 	ID                string    `json:"id"`
 	GroupID           string    `json:"group_id,omitempty"`
 	ExternalSessionID string    `json:"external_session_id,omitempty"`
+	LeaseID           string    `json:"lease_id,omitempty"`
 	GPU               int       `json:"gpu"`
 	TokenHash         string    `json:"token_hash"`
 	Holder            string    `json:"holder"`
@@ -129,6 +130,7 @@ type Authorization struct {
 	ContainerID      string    `json:"container_id,omitempty"`
 	ContainerPattern string    `json:"container_pattern,omitempty"`
 	Namespace        string    `json:"namespace,omitempty"`
+	LeaseID          string    `json:"lease_id,omitempty"`
 	CreatedAt        time.Time `json:"created_at"`
 	ExpiresAt        time.Time `json:"expires_at,omitempty"`
 	Active           bool      `json:"active"`
@@ -220,6 +222,9 @@ type GPUSnapshot struct {
 	Vendor           string           `json:"vendor,omitempty"`
 	Model            string           `json:"model,omitempty"`
 	UUID             string           `json:"uuid,omitempty"`
+	PCIBusID         string           `json:"pci_bus_id,omitempty"`
+	RenderNode       string           `json:"render_node,omitempty"`
+	NUMANode         *int             `json:"numa_node,omitempty"`
 	State            string           `json:"state"`
 	MemoryUsedBytes  *uint64          `json:"memory_used_bytes,omitempty"`
 	MemoryTotalBytes *uint64          `json:"memory_total_bytes,omitempty"`
@@ -260,6 +265,7 @@ type ReservationView struct {
 	ID                string    `json:"id"`
 	GroupID           string    `json:"group_id,omitempty"`
 	ExternalSessionID string    `json:"external_session_id,omitempty"`
+	LeaseID           string    `json:"lease_id,omitempty"`
 	GPU               int       `json:"gpu"`
 	Holder            string    `json:"holder"`
 	Purpose           string    `json:"purpose,omitempty"`
@@ -285,6 +291,7 @@ type AuthorizationView struct {
 	ContainerID      string     `json:"container_id,omitempty"`
 	ContainerPattern string     `json:"container_pattern,omitempty"`
 	Namespace        string     `json:"namespace,omitempty"`
+	LeaseID          string     `json:"lease_id,omitempty"`
 	CreatedAt        time.Time  `json:"created_at"`
 	ExpiresAt        *time.Time `json:"expires_at,omitempty"`
 	Active           bool       `json:"active"`
@@ -345,4 +352,60 @@ type PSRow struct {
 	GPU     string `json:"gpu"`
 	User    string `json:"user"`
 	Command string `json:"command"`
+}
+
+const (
+	NodeLeaseActive = "active"
+	NodeLeaseEnded  = "ended"
+
+	LeaseEndReleased = "released"
+	LeaseEndExpired  = "expired"
+	LeaseEndRevoked  = "revoked"
+)
+
+// NodeLease is a GPU lease as a node daemon holds it. State is NodeLeaseActive
+// or NodeLeaseEnded, and EndReason is one of the LeaseEnd values once it ended.
+// NextReservationAt is the start of the earliest later reservation on any of
+// the lease's GPUs; a renewal never moves ExpiresAt past it.
+type NodeLease struct {
+	LeaseID           string          `json:"lease_id"`
+	GroupID           string          `json:"group_id"`
+	Holder            string          `json:"holder"`
+	State             string          `json:"state"`
+	EndReason         string          `json:"end_reason,omitempty"`
+	GPUs              []LeaseGPU      `json:"gpus"`
+	Workloads         []LeaseWorkload `json:"workloads"`
+	CreatedAt         time.Time       `json:"created_at"`
+	ExpiresAt         time.Time       `json:"expires_at"`
+	NextReservationAt *time.Time      `json:"next_reservation_at"`
+	EndedAt           *time.Time      `json:"ended_at,omitempty"`
+}
+
+// LeaseGPU describes one leased GPU. Pointer fields are null when the node
+// cannot tell.
+type LeaseGPU struct {
+	Index      int     `json:"index"`
+	UUID       *string `json:"uuid"`
+	PCIBusID   *string `json:"pci_bus_id"`
+	RenderNode *string `json:"render_node"`
+	NUMANode   *int    `json:"numa_node"`
+	Vendor     string  `json:"vendor"`
+	Model      string  `json:"model"`
+}
+
+// LeaseWorkload is a container a lease authorizes. WorkloadID is the
+// authorization's auth_ ID. ContainerID and Owner are set only for rootless
+// Podman.
+type LeaseWorkload struct {
+	WorkloadID  string    `json:"workload_id"`
+	Runtime     string    `json:"runtime"`
+	Container   string    `json:"container"`
+	ContainerID *string   `json:"container_id"`
+	Owner       *string   `json:"owner"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// NodeLeaseList is every lease a node holds or ended within the last 24 hours.
+type NodeLeaseList struct {
+	Leases []NodeLease `json:"leases"`
 }

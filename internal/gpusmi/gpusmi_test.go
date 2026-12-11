@@ -11,6 +11,30 @@ import (
 	"gpuardian/internal/model"
 )
 
+func TestNormalizePCIBusID(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "amd-smi bdf", in: "0000:75:00.0", want: "0000:75:00.0"},
+		{name: "nvidia-smi eight-digit domain", in: "00000000:65:00.0", want: "0000:65:00.0"},
+		{name: "upper case and spaces", in: " 0000:C1:00.1 ", want: "0000:c1:00.1"},
+		{name: "wide domain", in: "00010000:E1:00.0", want: "10000:e1:00.0"},
+		{name: "not reported", in: "N/A", want: ""},
+		{name: "path traversal", in: "../../etc", want: ""},
+		{name: "missing function", in: "0000:75:00", want: ""},
+		{name: "empty", in: "", want: ""},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := NormalizePCIBusID(test.in); got != test.want {
+				t.Fatalf("NormalizePCIBusID(%q) = %q, want %q", test.in, got, test.want)
+			}
+		})
+	}
+}
+
 func TestProcessFlightCoalescesConcurrentCallers(t *testing.T) {
 	var flight ProcessFlight
 	var calls atomic.Int32

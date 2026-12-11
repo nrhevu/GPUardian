@@ -362,6 +362,8 @@ function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [userOpen, setUserOpen] = useState(false);
   const [deleteUserTarget, setDeleteUserTarget] = useState(null);
+  const [serviceEditTarget, setServiceEditTarget] = useState(null);
+  const [serviceTokenTarget, setServiceTokenTarget] = useState(null);
   const [deleteServerTarget, setDeleteServerTarget] = useState(null);
   const [deleteNodeGroupTarget, setDeleteNodeGroupTarget] = useState(null);
   const [serverMenu, setServerMenu] = useState(null);
@@ -983,7 +985,16 @@ function App() {
   // Fleet state is structurally shared across polls, so these arrays keep their
   // identity until the selected node's data actually changes.
   const gpus = current?.snapshot?.gpus || emptyList;
-  const reservations = current?.snapshot?.reservations || emptyList;
+  const rawReservations = current?.snapshot?.reservations || emptyList;
+  const leaseRefs = current?.lease_refs;
+  // A lease's reservations carry its https ref_url so the schedule can link the run.
+  const reservations = useMemo(() => {
+    if (!leaseRefs) return rawReservations;
+    return rawReservations.map((reservation) => {
+      const ref = reservation.lease_id ? leaseRefs[reservation.lease_id] : "";
+      return ref && ref.startsWith("https://") ? { ...reservation, ref_url: ref } : reservation;
+    });
+  }, [rawReservations, leaseRefs]);
   const authorizations = current?.snapshot?.authorizations || emptyList;
   const isAdmin = auth.role === "admin";
   const fixedKey = fixedKeys.find((key) => sameText(key.owner, auth.user)) || null;
@@ -1352,6 +1363,15 @@ function App() {
     });
     setUserOpen(false);
     setUsers((previous) => [...previous, user]);
+  }
+
+  async function updateServiceAccount(values) {
+    const updated = await api("/api/users", {
+      method: "PATCH",
+      body: JSON.stringify(values),
+    });
+    setServiceEditTarget(null);
+    setUsers((previous) => previous.map((user) => sameText(user.username, updated.username) ? updated : user));
   }
 
   async function deleteUser(username) {
@@ -1858,6 +1878,8 @@ function App() {
             currentUser={auth.user}
             onCreate={() => setUserOpen(true)}
             onDelete={setDeleteUserTarget}
+            onEdit={setServiceEditTarget}
+            onTokens={setServiceTokenTarget}
           />
         )}
       </main>
@@ -1874,7 +1896,18 @@ function App() {
       )}
       {passwordOpen && <ChangePasswordModal onClose={() => setPasswordOpen(false)} onSubmit={changePassword} />}
       {accessTokenOpen && <AccessTokenModal onClose={() => setAccessTokenOpen(false)} />}
-      {isAdmin && userOpen && <CreateUserModal onClose={() => setUserOpen(false)} onSubmit={createUser} />}
+      {isAdmin && userOpen && <CreateUserModal servers={servers} onClose={() => setUserOpen(false)} onSubmit={createUser} />}
+      {isAdmin && serviceEditTarget && (
+        <EditServiceAccountModal
+          user={serviceEditTarget}
+          servers={servers}
+          onClose={() => setServiceEditTarget(null)}
+          onSubmit={updateServiceAccount}
+        />
+      )}
+      {isAdmin && serviceTokenTarget && (
+        <ServiceTokenModal user={serviceTokenTarget} onClose={() => setServiceTokenTarget(null)} />
+      )}
       {isAdmin && deleteUserTarget && (
         <DeleteUserModal
           user={deleteUserTarget}
@@ -3092,6 +3125,7 @@ function ScheduleBlockButton({ block, colors = reservationPalette[0], nowMS, onO
     >
       <div className="booking-topline">
         <strong>{block.label}</strong>
+        {block.lease_id && <span className="lease-tag">lease</span>}
       </div>
       {showSpan && (
         <div className="booking-span">
@@ -3525,7 +3559,7 @@ function authorizationHistoryScopeValue(scope) {
   return scope.selector || "—";
 }
 
-function UsersView({ users, currentUser, onCreate, onDelete }) {
+function UsersView({ users, currentUser, onCreate, onDelete, onEdit, onTokens }) {
   return (
     <section className="keys-panel users-panel">
       <div className="section-heading">
@@ -3542,8 +3576,15 @@ function UsersView({ users, currentUser, onCreate, onDelete }) {
               <strong>{user.username}</strong>
               <span className="key-subtitle">
                 {user.role} · {new Date(user.created_at).toLocaleDateString()}
+                {user.role === "service" && ` · ${user.gpu_quota} GPUs · ${(user.allowed_nodes || []).length} nodes${user.disabled ? " · disabled" : ""}`}
               </span>
             </div>
+            {user.role === "service" && (
+              <>
+                <button type="button" className="small-button" onClick={() => onTokens(user)}>Tokens</button>
+                <button type="button" className="small-button" onClick={() => onEdit(user)}>Edit</button>
+              </>
+            )}
             {!sameText(user.username, currentUser) && (
               <button type="button" className="small-danger-button" onClick={() => onDelete(user)}>
                 Delete
@@ -3753,7 +3794,7 @@ function AccessTokenModal({ onClose }) {
           <div className="space-y-2">
             {tokens.length === 0 && <p className="rounded-md border border-dashed p-3 text-sm text-muted-foreground">No access tokens yet.</p>}
             {tokens.map((token) => {
-              const inactive = Boolean(token.revoked_at) || new Date(token.expires_at).getTime() <= Date.now();
+              const inactive = Boolean(token.revoked_at) || (Boolean(token.expires_at) && new Date(token.expires_at).getTime() <= Date.now());
               return (
                 <div key={token.id} className="flex items-start gap-3 rounded-md border p-3">
                   <div className="min-w-0 flex-1">
@@ -3764,7 +3805,7 @@ function AccessTokenModal({ onClose }) {
                     </div>
                     <p className="mt-1 break-words text-xs text-muted-foreground">{(token.scopes || []).join(" · ")}</p>
                     <p className="mt-1 text-xs text-muted-foreground">
-                      Expires {new Date(token.expires_at).toLocaleString()}
+                      {token.expires_at ? `Expires ${new Date(token.expires_at).toLocaleString()}` : "No expiry"}
                       {token.last_used_at ? ` · Last used ${new Date(token.last_used_at).toLocaleString()}` : " · Never used"}
                     </p>
                   </div>
@@ -3780,8 +3821,217 @@ function AccessTokenModal({ onClose }) {
   );
 }
 
-function CreateUserModal({ onClose, onSubmit }) {
+function ServiceAccountFields({ servers, nodes, quota, onNodes, onQuota }) {
+  return (
+    <>
+      <fieldset>
+        <legend className="mb-2 text-sm font-medium">Allowed nodes</legend>
+        <div className="grid gap-2 sm:grid-cols-2">
+          {servers.filter((server) => !server.archived).map((server) => (
+            <label key={server.id} className="checkbox-line rounded-md border px-2.5 py-2 text-xs">
+              <input
+                type="checkbox"
+                checked={nodes.has(server.id)}
+                onChange={(event) => {
+                  const next = new Set(nodes);
+                  if (event.target.checked) next.add(server.id); else next.delete(server.id);
+                  onNodes(next);
+                }}
+              />
+              {server.name || server.id}
+            </label>
+          ))}
+        </div>
+      </fieldset>
+      <label>GPU quota
+        <input type="number" min={1} max={1024} value={quota} onChange={(event) => onQuota(event.target.value)} required />
+      </label>
+    </>
+  );
+}
+
+function EditServiceAccountModal({ user, servers, onClose, onSubmit }) {
+  const [nodes, setNodes] = useState(() => new Set(user.allowed_nodes || []));
+  const [quota, setQuota] = useState(user.gpu_quota || 1);
+  const [disabled, setDisabled] = useState(Boolean(user.disabled));
+  const [error, setError] = useState("");
+  const [pending, setPending] = useState(false);
+  // The stored list can name a node that was deleted since. The gateway
+  // refuses such an ID, so send only registered ones, and leave the list out
+  // when none is left so quota and the disabled flag still save.
+  const isRegistered = (id) => servers.some((server) => server.id === id);
+  const registeredNodes = Array.from(nodes).filter(isRegistered);
+  const clearedAllNodes = registeredNodes.length === 0 && (user.allowed_nodes || []).some(isRegistered);
+  return (
+    <Modal title={`Edit ${user.username}`} onClose={onClose} hideClose>
+      <form
+        className="modal-form"
+        onSubmit={async (event) => {
+          event.preventDefault();
+          if (pending) return;
+          setPending(true);
+          setError("");
+          try {
+            const patch = { username: user.username, gpu_quota: Number(quota), disabled };
+            if (registeredNodes.length > 0) patch.allowed_nodes = registeredNodes;
+            await onSubmit(patch);
+          } catch (err) {
+            setError(err.message);
+          } finally {
+            setPending(false);
+          }
+        }}
+      >
+        <ServiceAccountFields servers={servers} nodes={nodes} quota={quota} onNodes={setNodes} onQuota={setQuota} />
+        <label className="checkbox-line"><input type="checkbox" checked={disabled} onChange={(event) => setDisabled(event.target.checked)} />Disabled (its tokens are refused)</label>
+        {error && <div className="modal-error">{error}</div>}
+        <div className="modal-actions">
+          <button type="button" className="small-button" onClick={onClose} disabled={pending}>Cancel</button>
+          <button className="primary-button" disabled={pending || clearedAllNodes}>{pending ? "Saving" : "Save"}</button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+function ServiceTokenModal({ user, onClose }) {
+  const base = `/api/users/${encodeURIComponent(user.username)}/access-tokens`;
+  const [tokens, setTokens] = useState([]);
+  const [supportedScopes, setSupportedScopes] = useState([]);
+  const [selectedScopes, setSelectedScopes] = useState(new Set());
+  const [name, setName] = useState("");
+  const [expiryDays, setExpiryDays] = useState(0);
+  const [createdSecret, setCreatedSecret] = useState("");
+  const [copied, setCopied] = useState(false);
+  const [error, setError] = useState("");
+  const [pending, setPending] = useState(false);
+
+  async function loadTokens() {
+    const response = await api(base);
+    setTokens(response.tokens || []);
+    setSupportedScopes(response.supported_scopes || []);
+  }
+
+  useEffect(() => {
+    loadTokens().catch((err) => setError(err.message));
+  }, []);
+
+  async function createToken(event) {
+    event.preventDefault();
+    if (pending) return;
+    setPending(true);
+    setError("");
+    try {
+      const body = { name, scopes: Array.from(selectedScopes) };
+      if (Number(expiryDays) > 0) body.expiry_days = Number(expiryDays);
+      const token = await api(base, { method: "POST", body: JSON.stringify(body) });
+      setCreatedSecret(token.secret || "");
+      setName("");
+      await loadTokens();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setPending(false);
+    }
+  }
+
+  async function revokeToken(id) {
+    setPending(true);
+    setError("");
+    try {
+      await api(`${base}/${encodeURIComponent(id)}`, { method: "DELETE" });
+      await loadTokens();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setPending(false);
+    }
+  }
+
+  async function copySecret() {
+    await navigator.clipboard?.writeText(createdSecret);
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1200);
+  }
+
+  return (
+    <Modal title={`Tokens for ${user.username}`} onClose={onClose} className="max-w-3xl">
+      <div className="space-y-5 px-5 pt-4 pb-5">
+        {createdSecret && (
+          <div className="rounded-lg border border-status-warning-fg/40 bg-status-warning-bg p-3">
+            <p className="mb-2 text-xs font-medium text-status-warning-fg">Copy this token now. It cannot be revealed again.</p>
+            <div className="flex min-w-0 gap-2">
+              <code className="min-w-0 flex-1 break-all rounded-md bg-slate-950 px-3 py-2 text-xs text-slate-100">{createdSecret}</code>
+              <button type="button" className="small-button shrink-0" onClick={copySecret}>{copied ? "Copied" : "Copy"}</button>
+            </div>
+          </div>
+        )}
+        <form className="space-y-3 rounded-lg border p-4" onSubmit={createToken}>
+          <div className="grid gap-3 sm:grid-cols-[1fr_9rem]">
+            <label>Name<input value={name} maxLength={80} onChange={(event) => setName(event.target.value)} placeholder="InferenceNX control plane" required /></label>
+            <label>Expires in
+              <select value={expiryDays} onChange={(event) => setExpiryDays(Number(event.target.value))}>
+                <option value={0}>Never</option>
+                <option value={90}>90 days</option>
+                <option value={365}>1 year</option>
+              </select>
+            </label>
+          </div>
+          <fieldset>
+            <legend className="mb-2 text-sm font-medium">Scopes</legend>
+            <div className="grid gap-2 sm:grid-cols-3">
+              {supportedScopes.map((scope) => (
+                <label key={scope} className="checkbox-line rounded-md border px-2.5 py-2 font-mono text-xs">
+                  <input
+                    type="checkbox"
+                    checked={selectedScopes.has(scope)}
+                    onChange={(event) => setSelectedScopes((current) => {
+                      const next = new Set(current);
+                      if (event.target.checked) next.add(scope); else next.delete(scope);
+                      return next;
+                    })}
+                  />
+                  {scope}
+                </label>
+              ))}
+            </div>
+          </fieldset>
+          <button className="primary-button" disabled={pending || selectedScopes.size === 0}>{pending ? "Creating" : "Create token"}</button>
+        </form>
+        <div className="space-y-2">
+          {tokens.length === 0 && <p className="rounded-md border border-dashed p-3 text-sm text-muted-foreground">No tokens yet.</p>}
+          {tokens.map((token) => {
+            const inactive = Boolean(token.revoked_at) || (Boolean(token.expires_at) && new Date(token.expires_at).getTime() <= Date.now());
+            return (
+              <div key={token.id} className="flex items-start gap-3 rounded-md border p-3">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <strong className="text-sm">{token.name}</strong>
+                    <code className="text-xs text-muted-foreground">{token.id}</code>
+                    {inactive && <span className="text-xs text-destructive">Inactive</span>}
+                  </div>
+                  <p className="mt-1 break-words text-xs text-muted-foreground">{(token.scopes || []).join(" · ")}</p>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    {token.expires_at ? `Expires ${new Date(token.expires_at).toLocaleString()}` : "No expiry"}
+                    {token.last_used_at ? ` · Last used ${new Date(token.last_used_at).toLocaleString()}` : " · Never used"}
+                  </p>
+                </div>
+                {!inactive && <button type="button" className="danger-button shrink-0" disabled={pending} onClick={() => revokeToken(token.id)}>Revoke</button>}
+              </div>
+            );
+          })}
+        </div>
+        {error && <div className="modal-error">{error}</div>}
+      </div>
+    </Modal>
+  );
+}
+
+function CreateUserModal({ servers = [], onClose, onSubmit }) {
   const [form, setForm] = useState({ username: "", password: "", role: "user" });
+  const [nodes, setNodes] = useState(() => new Set());
+  const [quota, setQuota] = useState(8);
+  const isService = form.role === "service";
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
   return (
@@ -3796,7 +4046,9 @@ function CreateUserModal({ onClose, onSubmit }) {
           setPending(true);
           setError("");
           try {
-            await onSubmit(form);
+            await onSubmit(isService
+              ? { username: form.username, role: "service", allowed_nodes: Array.from(nodes), gpu_quota: Number(quota) }
+              : form);
           } catch (err) {
             setError(err.message === "user already exists" ? "Username already exists." : err.message);
           } finally {
@@ -3805,17 +4057,19 @@ function CreateUserModal({ onClose, onSubmit }) {
         }}
       >
         <label>Username<input value={form.username} onChange={(event) => setForm({ ...form, username: event.target.value })} placeholder="researcher" required /></label>
-        <label>Password<input type="password" value={form.password} onChange={(event) => setForm({ ...form, password: event.target.value })} placeholder="Password" required /></label>
+        {!isService && <label>Password<input type="password" value={form.password} onChange={(event) => setForm({ ...form, password: event.target.value })} placeholder="Password" required /></label>}
         <label>Role
           <select value={form.role} onChange={(event) => setForm({ ...form, role: event.target.value })}>
             <option value="user">User</option>
             <option value="admin">Admin</option>
+            <option value="service">Service account</option>
           </select>
         </label>
+        {isService && <ServiceAccountFields servers={servers} nodes={nodes} quota={quota} onNodes={setNodes} onQuota={setQuota} />}
         {error && <div className="modal-error">{error}</div>}
         <div className="modal-actions">
           <button type="button" className="small-button" onClick={onClose} disabled={pending}>Cancel</button>
-          <button className="primary-button" disabled={pending}>{pending ? "Creating" : "Create"}</button>
+          <button className="primary-button" disabled={pending || (isService && nodes.size === 0)}>{pending ? "Creating" : "Create"}</button>
         </div>
       </form>
     </Modal>
@@ -4002,6 +4256,17 @@ function ScheduleDetailModal({
           <div className="detail-row">
             <span>Purpose</span>
             <strong>{target.purpose}</strong>
+          </div>
+        )}
+        {target.lease_id && (
+          <div className="detail-row">
+            <span>Lease</span>
+            <strong>
+              <span className="lease-tag">lease</span>{" "}
+              {target.ref_url && target.ref_url.startsWith("https://")
+                ? <a href={target.ref_url} target="_blank" rel="noopener noreferrer">{target.ref_url}</a>
+                : target.lease_id}
+            </strong>
           </div>
         )}
         <div className="modal-actions">
@@ -4273,6 +4538,8 @@ function groupScheduleReservations(reservations) {
       label: reservation.purpose || reservation.holder || "Reserved",
       holder: reservation.holder || "",
       purpose: reservation.purpose || "",
+      lease_id: reservation.lease_id || "",
+      ref_url: reservation.ref_url || "",
       starts_at: reservation.starts_at || reservation.created_at,
       expires_at: reservation.expires_at,
       created_at: reservation.created_at,
@@ -4295,6 +4562,8 @@ function reservationLayoutSignature(reservations) {
     reservation.gpu,
     reservation.holder,
     reservation.purpose,
+    reservation.lease_id,
+    reservation.ref_url,
     reservation.starts_at,
     reservation.created_at,
     reservation.expires_at,
@@ -4384,6 +4653,8 @@ function scheduleBlock(job, dayStart, dayEnd) {
     gpus: job.gpus,
     holder: job.holder,
     purpose: job.purpose,
+    lease_id: job.lease_id,
+    ref_url: job.ref_url,
     reservations: job.reservations,
     start: visibleStart,
     end: visibleEnd,

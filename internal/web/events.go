@@ -101,7 +101,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	session, ok := s.browserSessionUser(r)
 	if !ok {
-		writeJSONError(w, http.StatusUnauthorized, "browser authentication required")
+		s.rejectUnauthenticatedBrowserCall(w, r)
 		return
 	}
 	updates, unsubscribe, ok := s.events.subscribe(session.User)

@@ -12,6 +12,7 @@ import (
 	"net/http/httptrace"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -55,6 +56,11 @@ type NodeAPI interface {
 	ShowKeys(ctx context.Context, server ServerRecord, rootKey string) (model.KeyStatus, error)
 	Allow(ctx context.Context, server ServerRecord, args protocol.AllowArgs) (model.AllowResult, error)
 	Revoke(ctx context.Context, server ServerRecord, args protocol.RevokeArgs) (map[string]string, error)
+	CreateLease(ctx context.Context, server ServerRecord, args protocol.LeaseCreateArgs) (model.NodeLease, error)
+	RenewLease(ctx context.Context, server ServerRecord, args protocol.LeaseRenewArgs) (model.NodeLease, error)
+	EndLease(ctx context.Context, server ServerRecord, args protocol.LeaseEndArgs) (model.NodeLease, error)
+	AddLeaseWorkload(ctx context.Context, server ServerRecord, args protocol.LeaseAddWorkloadArgs) (model.LeaseWorkload, error)
+	ListLeases(ctx context.Context, server ServerRecord) (model.NodeLeaseList, error)
 }
 
 // TelemetryNodeAPI reads a node's telemetry stream. With wait > 0 the node
@@ -66,6 +72,34 @@ type TelemetryNodeAPI interface {
 
 type ManagedKeyNodeAPI interface {
 	SyncManagedUserKeys(ctx context.Context, server ServerRecord, snapshot protocol.ManagedUserKeySnapshot) (protocol.ManagedUserKeySyncResult, error)
+}
+
+// NodeStatusError is a node's non-2xx answer. Lease is set when the body is a
+// protocol.LeaseError, and RetryAfter when the node sent a Retry-After header.
+type NodeStatusError struct {
+	Server     string
+	Status     int
+	Message    string
+	RetryAfter time.Duration
+	Lease      *protocol.LeaseError
+}
+
+func (e *NodeStatusError) Error() string { return fmt.Sprintf("node %s: %s", e.Server, e.Message) }
+
+// nodeNotReachedError marks a failure before the node received the whole
+// request: the endpoint was unusable, the connection was refused, or the
+// request was not fully written. The node cannot have acted on it.
+type nodeNotReachedError struct{ err error }
+
+func (e *nodeNotReachedError) Error() string { return e.err.Error() }
+func (e *nodeNotReachedError) Unwrap() error { return e.err }
+
+// NodeNotReached reports whether err happened before the node got the request.
+// A request that was sent and then timed out or lost its connection is not
+// "not reached": the node may have acted on it.
+func NodeNotReached(err error) bool {
+	var notReached *nodeNotReachedError
+	return errors.As(err, &notReached)
 }
 
 type TelemetryGapError struct {
@@ -389,10 +423,48 @@ func (c NodeClient) Revoke(ctx context.Context, server ServerRecord, args protoc
 	return result, err
 }
 
+// leaseCreateTimeout bounds POST /api/v1/leases. The gateway answers 202 when
+// it passes, which keeps the whole request inside InferenceNX's 10 s timeout.
+const leaseCreateTimeout = 8 * time.Second
+
+func (c NodeClient) CreateLease(ctx context.Context, server ServerRecord, args protocol.LeaseCreateArgs) (model.NodeLease, error) {
+	var lease model.NodeLease
+	err := c.callWithTimeout(ctx, leaseCreateTimeout, server, server.RootKey, http.MethodPost, "/api/v1/leases", args, &lease)
+	return lease, err
+}
+
+func (c NodeClient) RenewLease(ctx context.Context, server ServerRecord, args protocol.LeaseRenewArgs) (model.NodeLease, error) {
+	var lease model.NodeLease
+	err := c.call(ctx, server, server.RootKey, http.MethodPost, "/api/v1/leases/renew", args, &lease)
+	return lease, err
+}
+
+func (c NodeClient) EndLease(ctx context.Context, server ServerRecord, args protocol.LeaseEndArgs) (model.NodeLease, error) {
+	var lease model.NodeLease
+	err := c.call(ctx, server, server.RootKey, http.MethodPost, "/api/v1/leases/end", args, &lease)
+	return lease, err
+}
+
+func (c NodeClient) AddLeaseWorkload(ctx context.Context, server ServerRecord, args protocol.LeaseAddWorkloadArgs) (model.LeaseWorkload, error) {
+	var workload model.LeaseWorkload
+	err := c.call(ctx, server, server.RootKey, http.MethodPost, "/api/v1/leases/workloads", args, &workload)
+	return workload, err
+}
+
+func (c NodeClient) ListLeases(ctx context.Context, server ServerRecord) (model.NodeLeaseList, error) {
+	var list model.NodeLeaseList
+	err := c.call(ctx, server, server.RootKey, http.MethodGet, "/api/v1/leases", nil, &list)
+	return list, err
+}
+
 func (c NodeClient) call(ctx context.Context, server ServerRecord, rootKey, method, apiPath string, body any, out any) error {
+	return c.callWithTimeout(ctx, c.timeout(), server, rootKey, method, apiPath, body, out)
+}
+
+func (c NodeClient) callWithTimeout(ctx context.Context, timeout time.Duration, server ServerRecord, rootKey, method, apiPath string, body any, out any) error {
 	endpoint, err := joinURL(server.Endpoint, apiPath, c.AllowInsecureNodes)
 	if err != nil {
-		return err
+		return &nodeNotReachedError{err}
 	}
 	var payload *bytes.Reader
 	if body == nil {
@@ -404,7 +476,7 @@ func (c NodeClient) call(ctx context.Context, server ServerRecord, rootKey, meth
 		}
 		payload = bytes.NewReader(data)
 	}
-	requestCtx, cancel := context.WithTimeout(ctx, c.timeout())
+	requestCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	trace := &nodeCallTrace{start: time.Now()}
 	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(requestCtx, trace.clientTrace()), method, endpoint, payload)
@@ -425,6 +497,9 @@ func (c NodeClient) call(ctx context.Context, server ServerRecord, rootKey, meth
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
 		}
+		if trace.requestNotSent() {
+			return &nodeNotReachedError{trace.annotate(err)}
+		}
 		return trace.annotate(err)
 	}
 	defer resp.Body.Close()
@@ -433,14 +508,7 @@ func (c NodeClient) call(ctx context.Context, server ServerRecord, rootKey, meth
 		if err != nil {
 			return fmt.Errorf("node %s: %w", server.Name, err)
 		}
-		var errBody struct {
-			Error string `json:"error"`
-		}
-		_ = json.Unmarshal(data, &errBody)
-		if errBody.Error == "" {
-			errBody.Error = resp.Status
-		}
-		return fmt.Errorf("node %s: %s", server.Name, errBody.Error)
+		return nodeStatusError(server, resp, data)
 	}
 	data, err := readLimitedNodeBody(resp.Body, c.successLimit())
 	if err != nil {
@@ -457,6 +525,28 @@ func (c NodeClient) call(ctx context.Context, server ServerRecord, rootKey, meth
 	return json.Unmarshal(data, out)
 }
 
+func nodeStatusError(server ServerRecord, resp *http.Response, data []byte) *NodeStatusError {
+	var errBody struct {
+		Error string `json:"error"`
+		Code  string `json:"code"`
+	}
+	_ = json.Unmarshal(data, &errBody)
+	if errBody.Error == "" {
+		errBody.Error = resp.Status
+	}
+	result := &NodeStatusError{Server: server.Name, Status: resp.StatusCode, Message: errBody.Error}
+	if seconds, err := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); err == nil && seconds > 0 {
+		result.RetryAfter = time.Duration(seconds) * time.Second
+	}
+	if errBody.Code != "" {
+		var leaseErr protocol.LeaseError
+		if err := json.Unmarshal(data, &leaseErr); err == nil {
+			result.Lease = &leaseErr
+		}
+	}
+	return result
+}
+
 // nodeCallTrace records how far a node request got, so a timeout can say
 // whether the node was unreachable, silent, or slow to finish its reply.
 type nodeCallTrace struct {
@@ -468,6 +558,7 @@ type nodeCallTrace struct {
 	idle      time.Duration
 	wrote     time.Duration
 	wroteOK   bool
+	wroteErr  error
 	firstByte time.Duration
 	gotByte   bool
 }
@@ -479,10 +570,10 @@ func (t *nodeCallTrace) clientTrace() *httptrace.ClientTrace {
 			defer t.mu.Unlock()
 			t.gotConn, t.reused, t.idle = true, info.Reused, info.IdleTime
 		},
-		WroteRequest: func(httptrace.WroteRequestInfo) {
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
 			t.mu.Lock()
 			defer t.mu.Unlock()
-			t.wrote, t.wroteOK = time.Since(t.start), true
+			t.wrote, t.wroteOK, t.wroteErr = time.Since(t.start), true, info.Err
 		},
 		GotFirstResponseByte: func() {
 			t.mu.Lock()
@@ -490,6 +581,14 @@ func (t *nodeCallTrace) clientTrace() *httptrace.ClientTrace {
 			t.firstByte, t.gotByte = time.Since(t.start), true
 		},
 	}
+}
+
+// requestNotSent reports whether the request never left whole: no connection,
+// or the write failed.
+func (t *nodeCallTrace) requestNotSent() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return !t.wroteOK || t.wroteErr != nil
 }
 
 // annotate adds the stage a timed-out request reached to err.

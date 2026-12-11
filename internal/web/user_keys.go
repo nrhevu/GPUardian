@@ -17,6 +17,8 @@ import (
 
 const fixedKeySecretBytes = 24
 
+var errServiceAccountNoKey = errors.New("service accounts have no user key")
+
 type userKeyCipher struct {
 	aead cipher.AEAD
 }
@@ -112,7 +114,7 @@ func (s *UserStore) InitializeFixedKeys(master []byte) error {
 	}
 	changed := false
 	for i := range users {
-		if users[i].Disabled {
+		if users[i].Disabled || users[i].Role == RoleService {
 			continue
 		}
 		if users[i].KeyID == "" {
@@ -216,6 +218,9 @@ func (s *UserStore) RevealFixedKey(username string) (FixedUserKey, error) {
 		if user.Username != username || user.Disabled {
 			continue
 		}
+		if user.Role == RoleService {
+			return FixedUserKey{}, errServiceAccountNoKey
+		}
 		secret, err := s.keyCipher.reveal(user)
 		if err != nil {
 			return FixedUserKey{}, err
@@ -239,6 +244,9 @@ func (s *UserStore) RegenerateFixedKey(username string) (FixedUserKey, error) {
 	for i := range users {
 		if users[i].Username != username || users[i].Disabled {
 			continue
+		}
+		if users[i].Role == RoleService {
+			return FixedUserKey{}, errServiceAccountNoKey
 		}
 		version := users[i].KeyVersion + 1
 		if version < 1 {

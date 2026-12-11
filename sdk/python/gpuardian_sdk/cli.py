@@ -126,6 +126,50 @@ def build_parser() -> argparse.ArgumentParser:
     _add_page_arguments(jobs)
     jobs.set_defaults(handler=_history_jobs)
 
+    lease = commands.add_parser("lease", help="Lease GPUs on a node (service accounts).")
+    lease_commands = lease.add_subparsers(dest="lease_command", required=True)
+    lease_create = lease_commands.add_parser("create", help="Create a lease; GPUardian picks the GPUs.")
+    lease_create.add_argument("--node", required=True, help="Node server ID (srv_...).")
+    lease_create.add_argument("--gpu-count", required=True, type=int)
+    lease_create.add_argument("--ttl-seconds", required=True, type=int, help="60 to 3600.")
+    lease_create.add_argument("--purpose", required=True)
+    lease_create.add_argument("--idempotency-key", required=True)
+    lease_create.add_argument("--gpu-model", help="Exact model string from `capacity`.")
+    lease_create.add_argument("--ref-url", help="Absolute https URL shown in the UI.")
+    lease_create.add_argument(
+        "--workload",
+        action="append",
+        type=_workload_spec,
+        help="RUNTIME:CONTAINER to authorize, for example docker:trainer. Repeat for several.",
+    )
+    lease_create.set_defaults(handler=_lease_create)
+    lease_renew = lease_commands.add_parser("renew", help="Extend an active lease.")
+    lease_renew.add_argument("--id", required=True, dest="lease_id")
+    lease_renew.add_argument("--ttl-seconds", required=True, type=int)
+    lease_renew.set_defaults(handler=_lease_renew)
+    lease_end = lease_commands.add_parser("end", help="End a lease.")
+    lease_end.add_argument("--id", required=True, dest="lease_id")
+    lease_end.set_defaults(handler=_lease_end)
+    lease_add = lease_commands.add_parser("add-workload", help="Authorize a container on a lease.")
+    lease_add.add_argument("--id", required=True, dest="lease_id")
+    lease_add.add_argument("--runtime", required=True, choices=("docker", "podman"))
+    lease_add.add_argument("--container", required=True, help="Container name; ID or name for rootless Podman.")
+    lease_add.add_argument("--owner", help="Linux user owning a rootless Podman container.")
+    lease_add.set_defaults(handler=_lease_add_workload)
+    lease_get = lease_commands.add_parser("get", help="Read one lease.")
+    lease_get.add_argument("--id", required=True, dest="lease_id")
+    lease_get.set_defaults(handler=_lease_get)
+    lease_list = lease_commands.add_parser("list", help="List leases, newest first.")
+    lease_list.add_argument("--state", help="Comma-separated states; default pending,active.")
+    lease_list.add_argument("--node", help="Node server ID filter.")
+    lease_list.add_argument("--idempotency-key")
+    _add_page_arguments(lease_list)
+    lease_list.set_defaults(handler=_lease_list)
+
+    capacity = commands.add_parser("capacity", help="Show free GPUs per node and model.")
+    capacity.add_argument("--node", help="Node server ID filter.")
+    capacity.set_defaults(handler=_capacity)
+
     return parser
 
 
@@ -179,6 +223,13 @@ def _gpu_list(value: str) -> list[int]:
     if not gpus or any(gpu < 0 for gpu in gpus) or len(gpus) != len(set(gpus)):
         raise argparse.ArgumentTypeError("GPU indexes must be unique non-negative integers")
     return gpus
+
+
+def _workload_spec(value: str) -> dict[str, str]:
+    runtime, _, container = value.partition(":")
+    if runtime not in ("docker", "podman") or not container:
+        raise argparse.ArgumentTypeError("workload must be docker:NAME or podman:NAME")
+    return {"runtime": runtime, "container": container}
 
 
 def _filter_groups(value: str) -> list[dict[str, Any]]:
@@ -312,6 +363,52 @@ def _history_session(client: GpuardianClient, args: argparse.Namespace) -> Any:
 
 def _history_jobs(client: GpuardianClient, args: argparse.Namespace) -> Any:
     return client.history_session_jobs(args.session_id, limit=args.limit, cursor=args.cursor)
+
+
+def _lease_create(client: GpuardianClient, args: argparse.Namespace) -> Any:
+    result = client.create_lease(
+        args.node,
+        args.gpu_count,
+        args.ttl_seconds,
+        args.purpose,
+        args.idempotency_key,
+        gpu_model=args.gpu_model,
+        ref_url=args.ref_url,
+        workloads=args.workload,
+    )
+    print(f"http status: {result.status}", file=sys.stderr)
+    return result.lease
+
+
+def _lease_renew(client: GpuardianClient, args: argparse.Namespace) -> Any:
+    return client.renew_lease(args.lease_id, args.ttl_seconds)
+
+
+def _lease_end(client: GpuardianClient, args: argparse.Namespace) -> Any:
+    client.end_lease(args.lease_id)
+    return {"lease_id": args.lease_id, "ended": True}
+
+
+def _lease_add_workload(client: GpuardianClient, args: argparse.Namespace) -> Any:
+    return client.add_lease_workload(args.lease_id, args.runtime, args.container, owner=args.owner)
+
+
+def _lease_get(client: GpuardianClient, args: argparse.Namespace) -> Any:
+    return client.get_lease(args.lease_id)
+
+
+def _lease_list(client: GpuardianClient, args: argparse.Namespace) -> Any:
+    return client.list_leases(
+        state=args.state,
+        node=args.node,
+        idempotency_key=args.idempotency_key,
+        limit=args.limit,
+        cursor=args.cursor,
+    )
+
+
+def _capacity(client: GpuardianClient, args: argparse.Namespace) -> Any:
+    return client.capacity(node=args.node)
 
 
 def _print_json(value: Any) -> None:

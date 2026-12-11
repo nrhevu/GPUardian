@@ -18,6 +18,7 @@ import (
 )
 
 type authzNodeClient struct {
+	noLeaseNode
 	mu                sync.Mutex
 	snapshot          model.NodeSnapshot
 	keys              model.KeyStatus

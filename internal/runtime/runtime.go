@@ -70,6 +70,17 @@ type PodmanInspector interface {
 
 var ErrNotFound = errors.New("runtime object not found")
 
+// NoUserSessionError reports a rootless Podman owner with no systemd user
+// session. GPUardian cannot match that owner's containers, so none exist for it.
+type NoUserSessionError struct {
+	Username   string
+	RuntimeDir string
+}
+
+func (e *NoUserSessionError) Error() string {
+	return fmt.Sprintf("podman owner %s has no systemd user session (%s is missing)", e.Username, e.RuntimeDir)
+}
+
 type CLIResolver struct {
 	Timeout time.Duration
 	// pods shares one kubectl pod listing across container lookups. It is set
@@ -584,7 +595,7 @@ func runAsUser(cmd *exec.Cmd, uid int) error {
 	}
 	runtimeDir := filepath.Join(userRuntimeRoot, strconv.Itoa(uid))
 	if info, err := os.Stat(runtimeDir); err != nil || !info.IsDir() {
-		return fmt.Errorf("podman owner %s has no systemd user session (%s is missing)", identity.Username, runtimeDir)
+		return &NoUserSessionError{Username: identity.Username, RuntimeDir: runtimeDir}
 	}
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}

@@ -10,10 +10,11 @@ const (
 	ingestedEventRetention = 48 * time.Hour
 	minuteRollupRetention  = 90 * 24 * time.Hour
 	retentionBatchSize     = 5000
+	endedLeaseRetention    = 30 * 24 * time.Hour
 )
 
 // PruneRetention deletes telemetry dedupe keys older than 48 hours and GPU
-// minute rollups older than 90 days. Rows are removed in bounded batches, each
+// minute rollups older than 90 days, and ended leases 30 days after they ended. Rows are removed in bounded batches, each
 // in its own short write transaction under writeMu, so telemetry ingest can
 // interleave with a large backlog. It returns early when ctx is cancelled;
 // a later call resumes where it stopped.
@@ -31,6 +32,7 @@ func (s *Store) pruneRetention(ctx context.Context, now time.Time, batchSize int
 		{table: "ingested_event_ids", column: "ingested_at_ms", cutoff: millis(now.Add(-ingestedEventRetention))},
 		{table: "gpu_minute_rollups", column: "minute_ms", cutoff: millis(now.Add(-minuteRollupRetention))},
 		{table: "node_gpu_minute_rollups", column: "minute_ms", cutoff: millis(now.Add(-minuteRollupRetention))},
+		{table: "leases", column: "ended_at_ms", cutoff: millis(now.Add(-endedLeaseRetention))},
 	}
 	for _, target := range targets {
 		statement := retentionDeleteSQL(target.table, target.column)

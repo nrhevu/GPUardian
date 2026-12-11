@@ -220,11 +220,12 @@ func (p CLIProvider) output(ctx context.Context, command string, args ...string)
 	return output.Bytes(), nil
 }
 
-// Devices reports static device identity (vendor/model/UUID) keyed by GPU
-// index. It is best-effort: any failure returns an empty map so the snapshot
-// simply omits the vendor/model/UUID fields rather than failing the whole
-// snapshot. The amd-smi static payload is a gpu_data array whose entries may
-// carry product_name/marketing_name/gpu_uuid fields alongside the gpu index.
+// Devices reports static device identity (vendor/model/UUID/PCI address) keyed
+// by GPU index. It is best-effort: any failure returns an empty map so the
+// snapshot simply omits those fields rather than failing the whole snapshot.
+// The amd-smi static payload is a gpu_data array whose entries may carry
+// product_name/marketing_name/gpu_uuid fields and a bus.bdf PCI address
+// alongside the gpu index.
 func (p CLIProvider) Devices(ctx context.Context) (map[int]gpusmi.DeviceInfo, error) {
 	timeout := p.Timeout
 	if timeout <= 0 {
@@ -282,6 +283,9 @@ func ParseDeviceJSON(data []byte) (map[int]gpusmi.DeviceInfo, error) {
 		}
 		if uuid, ok := stringField(firstValue(entry, "gpu_uuid", "uuid", "gpu_id")); ok {
 			info.UUID = uuid
+		}
+		if bdf, ok := firstString(entry, "bus.bdf", "bdf"); ok {
+			info.PCIBusID = gpusmi.NormalizePCIBusID(bdf)
 		}
 		out[gpu] = info
 	}

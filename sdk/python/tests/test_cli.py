@@ -5,7 +5,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 from gpuardian_sdk import cli
-from gpuardian_sdk.client import GpuardianError
+from gpuardian_sdk.client import GpuardianError, LeaseCreateResult
 
 
 class FakeClient:
@@ -66,6 +66,33 @@ class FakeClient:
     def history_search(self, **kwargs):
         self.calls.append(("history_search", kwargs))
         return {"sessions": [], "next_cursor": ""}
+
+    def create_lease(self, *args, **kwargs):
+        self.calls.append(("create_lease", args, kwargs))
+        return LeaseCreateResult(status=202, lease={"lease_id": "lse_1", "state": "pending"})
+
+    def renew_lease(self, lease_id, ttl_seconds):
+        self.calls.append(("renew_lease", lease_id, ttl_seconds))
+        return {"lease_id": lease_id}
+
+    def end_lease(self, lease_id):
+        self.calls.append(("end_lease", lease_id))
+
+    def add_lease_workload(self, lease_id, runtime, container, owner=None):
+        self.calls.append(("add_lease_workload", lease_id, runtime, container, owner))
+        return {"workload_id": "auth_1"}
+
+    def get_lease(self, lease_id):
+        self.calls.append(("get_lease", lease_id))
+        return {"lease_id": lease_id}
+
+    def list_leases(self, **kwargs):
+        self.calls.append(("list_leases", kwargs))
+        return {"leases": [], "next_cursor": None}
+
+    def capacity(self, node=None):
+        self.calls.append(("capacity", node))
+        return {"nodes": []}
 
     def history_session(self, session_id, **kwargs):
         self.calls.append(("history_session", session_id, kwargs))
@@ -269,6 +296,62 @@ class CLITests(unittest.TestCase):
         self.assertEqual(search_page[1]["cursor"], "c1")
         self.assertIsNone(search_first[1]["include_summary"])
         self.assertEqual(session, ("history_session", "sess_1", {"timeline_limit": 180}))
+
+    def test_lease_create_prints_lease_and_reports_status_on_stderr(self):
+        status, output, error = self.run_cli(
+            [
+                "--url", "https://gateway.example", "lease", "create",
+                "--node", "srv_a", "--gpu-count", "2", "--ttl-seconds", "600",
+                "--purpose", "run", "--idempotency-key", "k1",
+                "--workload", "docker:c1", "--workload", "podman:c2",
+            ]
+        )
+        self.assertEqual(status, 0)
+        self.assertEqual(json.loads(output), {"lease_id": "lse_1", "state": "pending"})
+        self.assertIn("202", error)
+        call = FakeClient.instances[0].calls[-1]
+        self.assertEqual(call[1], ("srv_a", 2, 600, "run", "k1"))
+        self.assertEqual(
+            call[2]["workloads"],
+            [{"runtime": "docker", "container": "c1"}, {"runtime": "podman", "container": "c2"}],
+        )
+        self.assertFalse([c for c in FakeClient.instances[0].calls if c[0] == "list_servers"])
+
+    def test_lease_subcommands_dispatch(self):
+        cases = (
+            (["renew", "--id", "lse_1", "--ttl-seconds", "300"], ("renew_lease", "lse_1", 300)),
+            (["end", "--id", "lse_1"], ("end_lease", "lse_1")),
+            (
+                ["add-workload", "--id", "lse_1", "--runtime", "podman", "--container", "c", "--owner", "alice"],
+                ("add_lease_workload", "lse_1", "podman", "c", "alice"),
+            ),
+            (["get", "--id", "lse_1"], ("get_lease", "lse_1")),
+            (
+                ["list", "--state", "active,pending", "--limit", "5"],
+                (
+                    "list_leases",
+                    {"state": "active,pending", "node": None, "idempotency_key": None, "limit": 5, "cursor": None},
+                ),
+            ),
+        )
+        for argv, expected in cases:
+            with self.subTest(argv=argv[0]):
+                FakeClient.instances = []
+                status, _, _ = self.run_cli(["--url", "https://gateway.example", "lease", *argv])
+                self.assertEqual(status, 0)
+                self.assertEqual(FakeClient.instances[0].calls[-1], expected)
+
+    def test_capacity_dispatch(self):
+        status, _, _ = self.run_cli(["--url", "https://gateway.example", "capacity", "--node", "srv_a"])
+        self.assertEqual(status, 0)
+        self.assertEqual(FakeClient.instances[0].calls[-1], ("capacity", "srv_a"))
+
+    def test_lease_workload_flag_rejects_unknown_runtime(self):
+        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+            cli.build_parser().parse_args(
+                ["lease", "create", "--node", "n", "--gpu-count", "1", "--ttl-seconds", "60",
+                 "--purpose", "p", "--idempotency-key", "k", "--workload", "lxc:c"]
+            )
 
     def test_missing_token_is_a_configuration_error(self):
         status, output, error = self.run_cli(

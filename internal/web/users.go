@@ -14,6 +14,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,6 +27,9 @@ import (
 const (
 	RoleAdmin = "admin"
 	RoleUser  = "user"
+	// RoleService marks a machine account for the lease API. It has no
+	// password, no managed user key, and signs in with access tokens only.
+	RoleService = "service"
 
 	passwordHashScheme        = "pbkdf2-sha256"
 	legacyPasswordHashScheme  = "sha256"
@@ -36,6 +41,8 @@ const (
 	maxUsernameBytes          = 64
 	maxUsersFileBytes         = 10 << 20
 	maxUsers                  = 256
+	maxServiceAllowedNodes    = 64
+	maxServiceGPUQuota        = 1024
 	maxConcurrentPasswordWork = 4
 	maxQueuedPasswordWork     = 32
 )
@@ -60,13 +67,24 @@ type UserRecord struct {
 	CreatedAt          time.Time           `json:"created_at"`
 	UpdatedAt          time.Time           `json:"updated_at"`
 	Disabled           bool                `json:"disabled,omitempty"`
+	// AllowedNodes, GPUQuota and Suspended apply to service accounts only.
+	// Suspended turns the account off without deleting it; Disabled above
+	// means deleted.
+	AllowedNodes []string `json:"allowed_nodes,omitempty"`
+	GPUQuota     int      `json:"gpu_quota,omitempty"`
+	Suspended    bool     `json:"suspended,omitempty"`
 }
 
+// PublicUser is what the admin API shows. For a service account, Disabled
+// reports Suspended.
 type PublicUser struct {
-	Username  string    `json:"username"`
-	Role      string    `json:"role"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	Username     string    `json:"username"`
+	Role         string    `json:"role"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+	AllowedNodes []string  `json:"allowed_nodes,omitempty"`
+	GPUQuota     int       `json:"gpu_quota,omitempty"`
+	Disabled     bool      `json:"disabled,omitempty"`
 }
 
 type UserStore struct {
@@ -176,7 +194,7 @@ func (s *UserStore) authenticate(ctx context.Context, username, password string,
 		if user.Username != username {
 			continue
 		}
-		if user.Disabled {
+		if user.Disabled || user.Role == RoleService {
 			break
 		}
 		candidate = user
@@ -234,6 +252,9 @@ func (s *UserStore) authenticate(ctx context.Context, username, password string,
 }
 
 func (s *UserStore) Create(username, password, role string) (PublicUser, error) {
+	if normalizeRole(role) == RoleService {
+		return PublicUser{}, errors.New("service accounts have no password; create them with CreateService")
+	}
 	if !s.tryAcquirePasswordWork() {
 		return PublicUser{}, errPasswordWorkBusy
 	}
@@ -329,7 +350,7 @@ func (s *UserStore) ChangePassword(username, currentPassword, newPassword string
 	}
 	var candidate UserRecord
 	for _, user := range users {
-		if user.Username != username || user.Disabled {
+		if user.Username != username || user.Disabled || user.Role == RoleService {
 			continue
 		}
 		candidate = user
@@ -550,6 +571,8 @@ func normalizeRole(role string) string {
 	switch strings.ToLower(strings.TrimSpace(role)) {
 	case RoleAdmin:
 		return RoleAdmin
+	case RoleService:
+		return RoleService
 	default:
 		return RoleUser
 	}
@@ -557,11 +580,160 @@ func normalizeRole(role string) string {
 
 func publicUser(user UserRecord) PublicUser {
 	return PublicUser{
-		Username:  user.Username,
-		Role:      user.Role,
-		CreatedAt: user.CreatedAt,
-		UpdatedAt: user.UpdatedAt,
+		Username:     user.Username,
+		Role:         user.Role,
+		CreatedAt:    user.CreatedAt,
+		UpdatedAt:    user.UpdatedAt,
+		AllowedNodes: append([]string(nil), user.AllowedNodes...),
+		GPUQuota:     user.GPUQuota,
+		Disabled:     user.Role == RoleService && user.Suspended,
 	}
+}
+
+// ServiceAccountPatch changes the fields that are set.
+type ServiceAccountPatch struct {
+	AllowedNodes *[]string
+	GPUQuota     *int
+	Disabled     *bool
+}
+
+func (s *UserStore) CreateService(username string, allowedNodes []string, gpuQuota int) (PublicUser, error) {
+	username, err := normalizeUsername(username)
+	if err != nil {
+		return PublicUser{}, err
+	}
+	allowedNodes, err = normalizeAllowedNodes(allowedNodes)
+	if err != nil {
+		return PublicUser{}, err
+	}
+	if err := validateGPUQuota(gpuQuota); err != nil {
+		return PublicUser{}, err
+	}
+	now := time.Now().UTC()
+	record := UserRecord{
+		Username: username, Role: RoleService, AllowedNodes: allowedNodes, GPUQuota: gpuQuota, CreatedAt: now, UpdatedAt: now,
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	users, err := s.loadLocked()
+	if err != nil {
+		return PublicUser{}, err
+	}
+	for _, user := range users {
+		if user.Username == username {
+			return PublicUser{}, errUsernameInUse
+		}
+	}
+	if len(users) >= maxUsers {
+		return PublicUser{}, fmt.Errorf("%w: maximum %d", errUserLimitReached, maxUsers)
+	}
+	if err := s.saveLocked(append(users, record)); err != nil {
+		return PublicUser{}, err
+	}
+	return publicUser(record), nil
+}
+
+func (s *UserStore) UpdateService(username string, patch ServiceAccountPatch) (PublicUser, error) {
+	username, err := normalizeUsername(username)
+	if err != nil {
+		return PublicUser{}, err
+	}
+	var allowedNodes []string
+	if patch.AllowedNodes != nil {
+		if allowedNodes, err = normalizeAllowedNodes(*patch.AllowedNodes); err != nil {
+			return PublicUser{}, err
+		}
+	}
+	if patch.GPUQuota != nil {
+		if err := validateGPUQuota(*patch.GPUQuota); err != nil {
+			return PublicUser{}, err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	users, err := s.loadLocked()
+	if err != nil {
+		return PublicUser{}, err
+	}
+	for i := range users {
+		if users[i].Username != username || users[i].Disabled {
+			continue
+		}
+		if users[i].Role != RoleService {
+			return PublicUser{}, errors.New("user is not a service account")
+		}
+		if patch.AllowedNodes != nil {
+			users[i].AllowedNodes = allowedNodes
+		}
+		if patch.GPUQuota != nil {
+			users[i].GPUQuota = *patch.GPUQuota
+		}
+		if patch.Disabled != nil {
+			users[i].Suspended = *patch.Disabled
+		}
+		users[i].UpdatedAt = time.Now().UTC()
+		if err := s.saveLocked(users); err != nil {
+			return PublicUser{}, err
+		}
+		return publicUser(users[i]), nil
+	}
+	return PublicUser{}, errors.New("user not found")
+}
+
+// RemoveAllowedNode takes a deleted server out of every service account's
+// allowed_nodes. An account can be left with none, and then leases nowhere
+// until an admin gives it a node.
+func (s *UserStore) RemoveAllowedNode(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	users, err := s.loadLocked()
+	if err != nil {
+		return err
+	}
+	changed := false
+	for i := range users {
+		kept := slices.DeleteFunc(slices.Clone(users[i].AllowedNodes), func(node string) bool { return node == id })
+		if len(kept) != len(users[i].AllowedNodes) {
+			users[i].AllowedNodes = kept
+			users[i].UpdatedAt = time.Now().UTC()
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return s.saveLocked(users)
+}
+
+func normalizeAllowedNodes(nodes []string) ([]string, error) {
+	seen := make(map[string]struct{}, len(nodes))
+	out := make([]string, 0, len(nodes))
+	for _, node := range nodes {
+		node = strings.TrimSpace(node)
+		if node == "" {
+			return nil, errors.New("allowed_nodes cannot contain an empty server ID")
+		}
+		if _, dup := seen[node]; dup {
+			continue
+		}
+		seen[node] = struct{}{}
+		out = append(out, node)
+	}
+	if len(out) == 0 {
+		return nil, errors.New("allowed_nodes needs at least one server ID")
+	}
+	if len(out) > maxServiceAllowedNodes {
+		return nil, fmt.Errorf("allowed_nodes can list at most %d servers", maxServiceAllowedNodes)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func validateGPUQuota(quota int) error {
+	if quota < 1 || quota > maxServiceGPUQuota {
+		return fmt.Errorf("gpu_quota must be between 1 and %d", maxServiceGPUQuota)
+	}
+	return nil
 }
 
 func hashPassword(password string) (string, error) {

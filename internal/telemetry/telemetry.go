@@ -46,6 +46,8 @@ const (
 	// CapabilityTelemetryWait marks a node whose telemetry endpoint accepts
 	// `wait`: an empty page is held until an event arrives or the wait ends.
 	CapabilityTelemetryWait = "telemetry_wait_v1"
+	// CapabilityLease marks a node that serves the /api/v1/leases endpoints.
+	CapabilityLease = "lease_v1"
 	// MaxPageWait bounds `wait`. It stays below the node HTTP read timeout,
 	// which would otherwise cancel the held request.
 	MaxPageWait = 10 * time.Second
@@ -276,7 +278,7 @@ func (o *Outbox) Info() Info {
 	defer o.mu.Unlock()
 	return Info{
 		NodeID: o.nodeID, BootID: o.bootID, StreamID: o.streamID, TelemetrySchema: SchemaVersion,
-		Capabilities: []string{"telemetry_v1", "reservation_external_session_id", "job_tracking", "gpu_samples", "managed_user_keys_v1", "managed_key_authority_v1", CapabilityTelemetryWait},
+		Capabilities: []string{"telemetry_v1", "reservation_external_session_id", "job_tracking", "gpu_samples", "managed_user_keys_v1", "managed_key_authority_v1", CapabilityTelemetryWait, CapabilityLease},
 	}
 }
 

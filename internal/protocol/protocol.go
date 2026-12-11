@@ -127,3 +127,77 @@ type RevokeArgs struct {
 type RootKeyArgs struct {
 	RootKey string `json:"root_key"`
 }
+
+// Lease requests go from the gateway to a node daemon that advertises the
+// lease_v1 capability, over the root-key authenticated node API:
+//
+//	POST /api/v1/leases            LeaseCreateArgs      -> model.NodeLease
+//	POST /api/v1/leases/renew      LeaseRenewArgs       -> model.NodeLease
+//	POST /api/v1/leases/end        LeaseEndArgs         -> model.NodeLease
+//	POST /api/v1/leases/workloads  LeaseAddWorkloadArgs -> model.LeaseWorkload
+//	GET  /api/v1/leases                                 -> model.NodeLeaseList
+//
+// A failed lease request answers with a LeaseError body. The gateway assigns
+// LeaseID, and the daemon deduplicates on it: a repeated create with a known
+// LeaseID returns that lease instead of taking more GPUs.
+type LeaseCreateArgs struct {
+	LeaseID    string              `json:"lease_id"`
+	Holder     string              `json:"holder"`
+	GPUCount   int                 `json:"gpu_count"`
+	GPUModel   string              `json:"gpu_model,omitempty"`
+	TTLSeconds int                 `json:"ttl_seconds"`
+	Purpose    string              `json:"purpose"`
+	Workloads  []LeaseWorkloadSpec `json:"workloads,omitempty"`
+}
+
+// LeaseWorkloadSpec names a container a lease authorizes. Runtime is
+// model.ModeDocker or model.ModePodman. Owner is set only for a rootless
+// Podman container, which must exist when it is added.
+type LeaseWorkloadSpec struct {
+	Runtime   string `json:"runtime"`
+	Container string `json:"container"`
+	Owner     string `json:"owner,omitempty"`
+}
+
+type LeaseAddWorkloadArgs struct {
+	LeaseID string `json:"lease_id"`
+	LeaseWorkloadSpec
+}
+
+type LeaseRenewArgs struct {
+	LeaseID    string `json:"lease_id"`
+	TTLSeconds int    `json:"ttl_seconds"`
+}
+
+// LeaseEndArgs ends a lease. Reason is model.LeaseEndReleased or
+// model.LeaseEndRevoked. Ending a lease that already ended returns it as it is.
+type LeaseEndArgs struct {
+	LeaseID string `json:"lease_id"`
+	Reason  string `json:"reason"`
+}
+
+const (
+	LeaseCodeInvalidRequest    = "invalid_request"
+	LeaseCodeInsufficientGPUs  = "insufficient_gpus"
+	LeaseCodeLeaseNotFound     = "lease_not_found"
+	LeaseCodeLeaseEnded        = "lease_ended"
+	LeaseCodeWorkloadLimit     = "workload_limit"
+	LeaseCodeContainerNotFound = "container_not_found"
+	LeaseCodeLookupBusy        = "lookup_busy"
+)
+
+// LeaseError is the body of a failed lease request. The HTTP status is 400
+// for invalid_request, 404 for lease_not_found, 409 for insufficient_gpus and
+// workload_limit, 410 for lease_ended, 422 for container_not_found, and 503
+// for lookup_busy, which also sets a Retry-After header.
+type LeaseError struct {
+	Error string `json:"error"`
+	Code  string `json:"code"`
+	// Set with insufficient_gpus.
+	Requested  int        `json:"requested,omitempty"`
+	Free       int        `json:"free,omitempty"`
+	NextFreeAt *time.Time `json:"next_free_at,omitempty"`
+	// Set with lease_ended.
+	State     string `json:"state,omitempty"`
+	EndReason string `json:"end_reason,omitempty"`
+}

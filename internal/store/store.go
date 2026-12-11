@@ -61,14 +61,26 @@ var (
 	ErrAuthorizationLimit = errors.New("active authorization limit reached for token")
 )
 
+// persistedState is the layout of state.json. Lease records sit beside the
+// fields of model.State, so a state file written before leases existed loads
+// unchanged.
+type persistedState struct {
+	model.State
+	NodeLeases []LeaseRecord `json:"node_leases,omitempty"`
+}
+
 type Store struct {
-	mu           sync.Mutex
-	rootKeyMu    sync.Mutex
-	cfg          config.Config
-	state        model.State
-	committed    model.State
-	loaded       bool
-	syncStateDir func(string) error
+	mu        sync.Mutex
+	rootKeyMu sync.Mutex
+	cfg       config.Config
+	state     model.State
+	committed model.State
+	// leases holds the GPU lease records. They are saved in state.json next to
+	// state, and committedLeases mirrors committed.
+	leases          []LeaseRecord
+	committedLeases []LeaseRecord
+	loaded          bool
+	syncStateDir    func(string) error
 	// auditMu serializes audit log appends and rotation independently of mu,
 	// so auditing never waits on (or holds up) a state write.
 	auditMu sync.Mutex
@@ -155,6 +167,12 @@ func (s *Store) SyncManagedUserKeys(rootKey string, snapshot protocol.ManagedUse
 	}
 	for i := range s.state.Reservations {
 		reservation := &s.state.Reservations[i]
+		if reservation.LeaseID != "" {
+			// A lease keeps its own identity even when its holder has the same
+			// name as a key owner; attaching it to that key would let the key
+			// authorize processes on the lease's GPUs.
+			continue
+		}
 		if reservation.GroupID == "" {
 			reservation.GroupID = oldTokenIDs[reservation.TokenHash]
 			if reservation.GroupID == "" {
@@ -242,12 +260,18 @@ func (s *Store) loadLocked() error {
 	if err != nil {
 		return err
 	}
-	if len(strings.TrimSpace(string(data))) == 0 {
-		s.state = model.State{}
-	} else if err := json.Unmarshal(data, &s.state); err != nil {
-		return err
+	var persisted persistedState
+	if len(strings.TrimSpace(string(data))) != 0 {
+		if err := json.Unmarshal(data, &persisted); err != nil {
+			return err
+		}
 	}
+	s.state = persisted.State
+	s.leases = persisted.NodeLeases
 	if err := validateStateBounds(s.state); err != nil {
+		return fmt.Errorf("invalid persisted state: %w", err)
+	}
+	if err := validateLeaseBounds(s.leases); err != nil {
 		return fmt.Errorf("invalid persisted state: %w", err)
 	}
 	// Older daemons also kept the last audit events in state.json. Every one
@@ -255,6 +279,7 @@ func (s *Store) loadLocked() error {
 	// so the copy is dropped here and disappears with the next save.
 	s.state.Audit = nil
 	s.committed = cloneState(s.state)
+	s.committedLeases = cloneLeaseRecords(s.leases)
 	s.loaded = true
 	return nil
 }
@@ -533,7 +558,7 @@ func (s *Store) RegisterManagedReservations(rootKey, userKeyID, purpose, externa
 			}
 		}
 	}
-	groupID := "grp_" + randomHex(8)
+	groupID := NewGroupID()
 	reservations := make([]model.Reservation, 0, len(gpus))
 	for _, gpu := range gpus {
 		reservations = append(reservations, model.Reservation{
@@ -707,12 +732,14 @@ func (s *Store) AddAuthorization(authorization model.Authorization) error {
 	if err := s.loadLocked(); err != nil {
 		return err
 	}
-	if err := checkTotalCapacity("authorization", len(s.state.Authorizations), 1, maxTotalAuthorizations); err != nil {
+	drop, freed := s.endedWorkloadsToDropLocked(1)
+	if err := checkTotalCapacity("authorization", len(s.state.Authorizations)-freed, 1, maxTotalAuthorizations); err != nil {
 		return err
 	}
 	if err := s.checkActiveAuthorizationCapacityLocked(authorization, time.Now().UTC(), -1); err != nil {
 		return err
 	}
+	s.dropEndedWorkloadsLocked(drop)
 	s.state.Authorizations = append(s.state.Authorizations, authorization)
 	return s.saveLocked()
 }
@@ -1080,6 +1107,7 @@ func (s *Store) status(now time.Time, allowedTokenHash string, all bool) (model.
 				ID:                reservation.ID,
 				GroupID:           reservationGroupID(reservation, tokenIDsByHash),
 				ExternalSessionID: reservation.ExternalSessionID,
+				LeaseID:           reservation.LeaseID,
 				GPU:               reservation.GPU,
 				Holder:            reservation.Holder,
 				Purpose:           reservation.Purpose,
@@ -1183,6 +1211,7 @@ func (s *Store) KeyStatus(rootKey string, now time.Time) (model.KeyStatus, error
 				ID:                reservation.ID,
 				GroupID:           reservationGroupID(reservation, tokenIDsByHash),
 				ExternalSessionID: reservation.ExternalSessionID,
+				LeaseID:           reservation.LeaseID,
 				GPU:               reservation.GPU,
 				Holder:            reservation.Holder,
 				Purpose:           reservation.Purpose,
@@ -1307,7 +1336,7 @@ func (s *Store) PruneUnreferencedInvalidEntitlements(now time.Time) error {
 		// remains authoritative; explicit token revocation already marks its
 		// related reservations revoked.
 		invalid := !reservation.Active || reservation.Revoked || !now.Before(reservation.ExpiresAt)
-		if invalid && !needed {
+		if invalid && !needed && reservation.LeaseID == "" {
 			changed = true
 			continue
 		}
@@ -1372,16 +1401,20 @@ func (s *Store) saveLocked() (err error) {
 	defer func() {
 		if err != nil {
 			s.state = cloneState(s.committed)
+			s.leases = cloneLeaseRecords(s.committedLeases)
 		}
 	}()
 
 	if err := validateStateBounds(s.state); err != nil {
 		return err
 	}
+	if err := validateLeaseBounds(s.leases); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(s.cfg.StatePath), 0700); err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(s.state, "", "  ")
+	data, err := json.MarshalIndent(persistedState{State: s.state, NodeLeases: s.leases}, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -1398,6 +1431,7 @@ func (s *Store) saveLocked() (err error) {
 		// fails, keeping the previous in-memory state would diverge from the
 		// file readers and could resurrect a revoked entitlement later.
 		s.committed = cloneState(s.state)
+		s.committedLeases = cloneLeaseRecords(s.leases)
 	}
 	if err != nil {
 		return err
@@ -1693,9 +1727,11 @@ func (s *Store) pruneExpiredLocked(now time.Time) bool {
 	}
 	s.state.Tokens = tokens
 
+	// Rows tagged with a lease are ended and removed only by EndLease and
+	// PruneLeases, which keep the lease record in step with them.
 	reservations := s.state.Reservations[:0]
 	for _, reservation := range s.state.Reservations {
-		if reservation.Revoked || !reservation.Active || !now.Before(reservation.ExpiresAt) || expiredTokenHashes[reservation.TokenHash] {
+		if reservation.LeaseID == "" && (reservation.Revoked || !reservation.Active || !now.Before(reservation.ExpiresAt) || expiredTokenHashes[reservation.TokenHash]) {
 			changed = true
 			continue
 		}
@@ -1705,7 +1741,7 @@ func (s *Store) pruneExpiredLocked(now time.Time) bool {
 
 	authorizations := s.state.Authorizations[:0]
 	for _, authorization := range s.state.Authorizations {
-		if authorization.Revoked || !authorization.Active || authorizationExpired(authorization, now) || expiredTokenHashes[authorization.TokenHash] {
+		if authorization.LeaseID == "" && (authorization.Revoked || !authorization.Active || authorizationExpired(authorization, now) || expiredTokenHashes[authorization.TokenHash]) {
 			changed = true
 			continue
 		}
@@ -1854,6 +1890,7 @@ func authorizationView(authorization model.Authorization, tokenID string) model.
 		ContainerID:      authorization.ContainerID,
 		ContainerPattern: authorization.ContainerPattern,
 		Namespace:        authorization.Namespace,
+		LeaseID:          authorization.LeaseID,
 		CreatedAt:        authorization.CreatedAt,
 		ExpiresAt:        timePtrIfSet(authorization.ExpiresAt),
 		Active:           authorization.Active,
@@ -1922,7 +1959,7 @@ func validateStateBounds(state model.State) error {
 		if err := validateGPUIndex(reservation.GPU); err != nil {
 			return fmt.Errorf("reservation %q: %w", reservation.ID, err)
 		}
-		if err := validatePersistedValues("reservation", reservation.ID, reservation.GroupID, reservation.ExternalSessionID, reservation.TokenHash, reservation.Holder, reservation.Purpose); err != nil {
+		if err := validatePersistedValues("reservation", reservation.ID, reservation.GroupID, reservation.ExternalSessionID, reservation.LeaseID, reservation.TokenHash, reservation.Holder, reservation.Purpose); err != nil {
 			return err
 		}
 	}
@@ -1941,6 +1978,7 @@ func validateStateBounds(state model.State) error {
 			authorization.ContainerID,
 			authorization.ContainerPattern,
 			authorization.Namespace,
+			authorization.LeaseID,
 		); err != nil {
 			return err
 		}
@@ -2113,6 +2151,10 @@ func randomHex(bytes int) string {
 
 func NewLeaseID() string {
 	return "lease_" + randomHex(8)
+}
+
+func NewGroupID() string {
+	return "grp_" + randomHex(8)
 }
 
 func NewReservationID() string {
