@@ -1769,21 +1769,17 @@ func (s *Store) pruneExpiredLocked(now time.Time) bool {
 	}
 	s.state.Bypasses = bypasses
 
-	if len(expiredTokenHashes) > 0 || changed {
-		activeAuthorizationIDs := map[string]bool{}
-		for _, authorization := range s.state.Authorizations {
-			activeAuthorizationIDs[authorization.ID] = true
+	// A claim outlives the authorization that made it: the holder may have other
+	// processes on the GPU, and only the next enforcement pass can tell.
+	claims := s.state.SoftClaims[:0]
+	for _, claim := range s.state.SoftClaims {
+		if expiredTokenHashes[claim.TokenHash] {
+			changed = true
+			continue
 		}
-		claims := s.state.SoftClaims[:0]
-		for _, claim := range s.state.SoftClaims {
-			if expiredTokenHashes[claim.TokenHash] || !activeAuthorizationIDs[claim.AuthorizationID] {
-				changed = true
-				continue
-			}
-			claims = append(claims, claim)
-		}
-		s.state.SoftClaims = claims
+		claims = append(claims, claim)
 	}
+	s.state.SoftClaims = claims
 
 	return changed
 }

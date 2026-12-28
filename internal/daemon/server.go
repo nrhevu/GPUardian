@@ -1836,6 +1836,9 @@ func (s *Server) enforcePass(ctx context.Context, processes []model.GPUProcess, 
 			enforcementAudits = append(enforcementAudits, event)
 		}
 	}
+	// Entitlements that end while the pass runs are cleaned up by the next one,
+	// after enforcement has seen them end.
+	startedAt := time.Now()
 	enforcementCtx, cancelEnforcement := context.WithTimeout(ctx, enforcementPassTimeout)
 	defer cancelEnforcement()
 	decisions, assessment, evictionErr := authorizer.EvictExpiredReservedProcesses(enforcementCtx, state, processes)
@@ -1877,13 +1880,13 @@ func (s *Server) enforcePass(ctx context.Context, processes []model.GPUProcess, 
 	_ = s.Store.AppendAudits(enforcementAudits)
 	s.settleLeasesLocked(now)
 	_ = s.Store.PruneLeases(now)
-	cleanupOK := s.cleanupExpiredReservationsState(state)
+	cleanupOK := s.cleanupExpiredReservationsState(state, startedAt)
 	cleanupOK = s.cleanupExpiredAuthorizationsState(state) && cleanupOK
 	s.cleanupFinishedBareAuthorizationsState(state)
 	cleanupOK = s.cleanupExpiredLeasesState(state) && cleanupOK
 	s.cleanupFinishedBareLeasesState(state)
 	if evictionErr == nil && cleanupOK {
-		_ = s.Store.Prune(now)
+		_ = s.Store.Prune(startedAt)
 	}
 }
 
@@ -2200,11 +2203,10 @@ func (s *Server) cleanupExpiredReservations() {
 	if err != nil {
 		return
 	}
-	s.cleanupExpiredReservationsState(state)
+	s.cleanupExpiredReservationsState(state, time.Now())
 }
 
-func (s *Server) cleanupExpiredReservationsState(state model.State) bool {
-	now := time.Now()
+func (s *Server) cleanupExpiredReservationsState(state model.State, now time.Time) bool {
 	ok := true
 	tokenIDs := make(map[string]string, len(state.Tokens))
 	for _, token := range state.Tokens {

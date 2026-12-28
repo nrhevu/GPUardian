@@ -1679,3 +1679,46 @@ func seedStoreState(st *Store, state model.State) {
 	st.committed = cloneState(state)
 	st.loaded = true
 }
+
+func TestPruneKeepsClaimUntilItsKeyEnds(t *testing.T) {
+	st := testStore(t)
+	rootKey, err := st.ReadOrCreateRootKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	_, token, err := st.RegisterSoftToken(rootKey, "alice", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorization := model.Authorization{ID: "auth_run", Mode: model.ModeUser, UID: 1000, TokenHash: token.Hash, TokenMode: token.Mode, Holder: "alice", CreatedAt: now, Active: true}
+	if err := st.AddAuthorization(authorization); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertSoftClaim(model.SoftClaim{GPU: 0, TokenHash: token.Hash, AuthorizationID: authorization.ID, Holder: "alice", RuntimePID: 10}, now); err != nil {
+		t.Fatal(err)
+	}
+	claims := func() int {
+		t.Helper()
+		if err := st.Prune(now); err != nil {
+			t.Fatal(err)
+		}
+		state, err := st.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(state.SoftClaims)
+	}
+	if err := st.ReleaseAuthorization(authorization.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := claims(); got != 1 {
+		t.Fatalf("claims = %d after the job ended, want 1 until enforcement settles it", got)
+	}
+	if err := st.Revoke(token.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := claims(); got != 0 {
+		t.Fatalf("claims = %d after the key was revoked, want 0", got)
+	}
+}

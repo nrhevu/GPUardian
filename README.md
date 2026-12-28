@@ -415,6 +415,14 @@ before the claim or appear later. Until a registered claimed workload actually
 uses the GPU, unrelated processes do not trigger a claim and are not evicted.
 An active reservation still takes precedence over a claim.
 
+A claim cannot be taken over. If several authorized workloads reach a free GPU
+between two enforcement passes, the process that started first gets the claim.
+If the process that made the claim exits, the GPU stays with the same holder
+while another of their authorized processes still uses it. The same applies
+when a reservation made with a managed key ends. A process that uses
+several GPUs is stopped as a whole when one of them is reserved or claimed by
+someone else, even if it may use the others.
+
 Each production node must be managed by exactly one web gateway. Current
 daemons bind managed-key sync to an authority derived from the gateway's
 `user-key.key` and reject snapshots from another gateway. When migrating a
