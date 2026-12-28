@@ -206,8 +206,14 @@ class GpuardianClient:
         starts_at: str | None = None,
         expires_at: str | None = None,
         mode: str | None = None,
+        evict_holders: list[str] | None = None,
     ) -> dict[str, Any]:
-        """POST /api/servers/{id}/reservations — create a GPU reservation."""
+        """POST /api/servers/{id}/reservations — create a GPU reservation.
+
+        A reservation that starts now fails with "gpu N is busy: claimed by X"
+        while X's claimed job runs there. Pass ``evict_holders=["X"]`` to stop
+        that job and take the GPU.
+        """
         body: dict[str, Any] = {"ttl": ttl or "1h"}
         if gpus is not None:
             body["gpus"] = gpus
@@ -219,6 +225,8 @@ class GpuardianClient:
             body["expires_at"] = expires_at
         if mode is not None:
             body["mode"] = mode
+        if evict_holders:
+            body["evict_holders"] = evict_holders
         return self._request(
             "POST",
             f"/api/servers/{quote(server_id, safe='')}/reservations",

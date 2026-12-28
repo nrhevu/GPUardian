@@ -372,6 +372,7 @@ function App() {
   const [revokeTarget, setRevokeTarget] = useState(null);
   const [scheduleTarget, setScheduleTarget] = useState(null);
   const [reserveHint, setReserveHint] = useState(null);
+  const [evictPrompt, setEvictPrompt] = useState(null);
   const [reservationSuccess, setReservationSuccess] = useState(null);
   const [successKey, setSuccessKey] = useState("");
   const [error, setError] = useState("");
@@ -1072,15 +1073,6 @@ function App() {
     });
   }
 
-  function showBusyGPUHint(conflict) {
-    const gpuLabel = conflict.gpus.join(", ");
-    const multiple = conflict.gpus.length > 1;
-    setReserveHint({
-      title: "Reservation unavailable",
-      message: `GPU ${gpuLabel} ${multiple ? "are" : "is"} busy. ${multiple ? "Processes are" : "A process is"} already running on ${multiple ? "these GPUs" : "this GPU"}. Stop ${multiple ? "them" : "it"} or choose another GPU/time window.`,
-    });
-  }
-
   async function addServer(values) {
     await api("/api/servers", {
       method: "POST",
@@ -1266,7 +1258,7 @@ function App() {
     if (JSON.stringify(next) !== JSON.stringify(nodeLayout)) void persistNodeLayout(next);
   });
 
-  async function reserve(values) {
+  async function reserve(values, evictHolders = []) {
     if (selectedGPUList.length === 0) {
       showSelectGPUHint();
       return;
@@ -1285,8 +1277,10 @@ function App() {
           gpus: targets,
           starts_at: new Date(values.start).toISOString(),
           expires_at: new Date(values.end).toISOString(),
+          ...(evictHolders.length > 0 && { evict_holders: evictHolders }),
         }),
       });
+      setEvictPrompt(null);
       setReservationSuccess({
         id: result.group_id,
         token: fixedKey,
@@ -1300,6 +1294,12 @@ function App() {
       setSelectedGPUs(new Set());
       await requestRefresh();
     } catch (err) {
+      const claims = claimConflicts(err.message);
+      if (claims) {
+        setEvictPrompt({ values, claims });
+        return;
+      }
+      setEvictPrompt(null);
       setReserveHint({
         title: "Reservation unavailable",
         message: formatReservationError(err.message),
@@ -1835,12 +1835,10 @@ function App() {
               <ReserveForm
                 owner={auth.user}
                 selected={selectedGPUList}
-                gpus={gpus}
                 reservations={reservations}
                 onMissingSelection={showSelectGPUHint}
                 onMissingDetails={showReservationDetailsHint}
                 onConflict={showReservationConflictHint}
-                onBusy={showBusyGPUHint}
                 onSubmit={reserve}
               />
             </aside>
@@ -1946,6 +1944,13 @@ function App() {
           onClose={() => setReservationSuccess(null)}
           onAuthorize={() => setAllowTarget(reservationSuccess.token)}
           onRevoke={() => setRevokeTarget(reservationSuccess)}
+        />
+      )}
+      {evictPrompt && (
+        <EvictClaimsModal
+          claims={evictPrompt.claims}
+          onClose={() => setEvictPrompt(null)}
+          onConfirm={() => reserve(evictPrompt.values, evictPrompt.claims.map((claim) => claim.holder))}
         />
       )}
       {reserveHint && (
@@ -3141,7 +3146,7 @@ function ScheduleBlockButton({ block, colors = reservationPalette[0], nowMS, onO
   );
 }
 
-function ReserveForm({ owner, selected, gpus, reservations, onMissingSelection, onMissingDetails, onConflict, onBusy, onSubmit }) {
+function ReserveForm({ owner, selected, reservations, onMissingSelection, onMissingDetails, onConflict, onSubmit }) {
   const defaults = defaultWindow();
   const [form, setForm] = useState({
     purpose: "",
@@ -3152,8 +3157,7 @@ function ReserveForm({ owner, selected, gpus, reservations, onMissingSelection, 
   const targetLabel = selected.length ? ` ${selected.join(", ")}` : "";
   const hasDetails = reservationDetailsComplete(form);
   const conflict = hasDetails ? reservationConflict(selected, reservations, form) : null;
-  const busyConflict = hasDetails ? busyGPUConflict(selected, gpus, form) : null;
-  const canSubmit = selected.length > 0 && hasDetails && !conflict && !busyConflict;
+  const canSubmit = selected.length > 0 && hasDetails && !conflict;
   function explainBlockedSubmit() {
     if (selected.length === 0) {
       onMissingSelection();
@@ -3165,10 +3169,6 @@ function ReserveForm({ owner, selected, gpus, reservations, onMissingSelection, 
     }
     if (conflict) {
       onConflict(conflict);
-      return;
-    }
-    if (busyConflict) {
-      onBusy(busyConflict);
     }
   }
   return (
@@ -3202,11 +3202,6 @@ function ReserveForm({ owner, selected, gpus, reservations, onMissingSelection, 
       {conflict && (
         <div className="form-warning">
           GPU {conflict.gpus.join(", ")} already reserved for this window.
-        </div>
-      )}
-      {busyConflict && (
-        <div className="form-warning">
-          GPU {busyConflict.gpus.join(", ")} {busyConflict.gpus.length > 1 ? "are" : "is"} busy now.
         </div>
       )}
       <div
@@ -4321,6 +4316,40 @@ function RevokeModal({ target, onClose, onSubmit }) {
   );
 }
 
+function EvictClaimsModal({ claims, onClose, onConfirm }) {
+  const [pending, setPending] = useState(false);
+  return (
+    <Modal title="Stop running jobs?" onClose={onClose} hideClose>
+      <div className="modal-note">
+        {claims.map((claim) => (
+          <p className="modal-message" key={claim.holder}>
+            <strong>{claim.holder}</strong> is running a job on GPU {claim.gpus.join(", ")}.
+          </p>
+        ))}
+        <p className="modal-message">Reserving now stops {claims.length > 1 ? "these jobs" : "this job"}. Unsaved work is lost.</p>
+        <div className="modal-actions">
+          <button type="button" className="small-button" onClick={onClose} disabled={pending}>Cancel</button>
+          <button
+            type="button"
+            className="primary-button"
+            disabled={pending}
+            onClick={async () => {
+              setPending(true);
+              try {
+                await onConfirm();
+              } finally {
+                setPending(false);
+              }
+            }}
+          >
+            {pending ? "Reserving" : "Stop and reserve"}
+          </button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
 function ReserveHintModal({ title, message, onClose }) {
   return (
     <Modal title={title} onClose={onClose} hideClose>
@@ -4456,35 +4485,19 @@ function reservationConflict(selected, reservations = [], values) {
   };
 }
 
-function busyGPUConflict(selected, gpus = [], values) {
-  if (selected.length === 0) {
-    return null;
+// claimConflicts reads the node's "gpu 0 is busy: claimed by alice; gpu 1 ..."
+// refusal. It returns the holders and their GPUs, or null when a GPU is refused
+// for another reason, which evicting claims would not solve.
+function claimConflicts(message) {
+  const gpusByHolder = new Map();
+  for (const part of (message || "").split("; ")) {
+    const match = part.match(/gpu (\d+) is busy: claimed by (.+)$/);
+    if (!match) {
+      return null;
+    }
+    gpusByHolder.set(match[2], [...(gpusByHolder.get(match[2]) || []), Number(match[1])]);
   }
-  const start = new Date(values.start);
-  const end = new Date(values.end);
-  const now = new Date();
-  if (
-    !Number.isFinite(start.getTime()) ||
-    !Number.isFinite(end.getTime()) ||
-    start >= end ||
-    start > now ||
-    end <= now
-  ) {
-    return null;
-  }
-  const selectedSet = new Set(selected);
-  const busy = gpus
-    .filter((gpu) => selectedSet.has(gpu.id) && (gpu.processes || []).some(usesGPUResources))
-    .map((gpu) => gpu.id)
-    .sort((left, right) => left - right);
-  if (busy.length === 0) {
-    return null;
-  }
-  return { gpus: busy };
-}
-
-function usesGPUResources(process) {
-  return Number(process?.mem_bytes || 0) > 0;
+  return [...gpusByHolder].map(([holder, gpus]) => ({ holder, gpus }));
 }
 
 function formatReservationError(message) {

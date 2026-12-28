@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -20,6 +23,7 @@ import (
 type authzNodeClient struct {
 	noLeaseNode
 	mu                sync.Mutex
+	reservationErr    error
 	snapshot          model.NodeSnapshot
 	keys              model.KeyStatus
 	lastReservation   protocol.RegisterArgs
@@ -72,6 +76,9 @@ func (c *authzNodeClient) CreateReservation(_ context.Context, _ ServerRecord, a
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.lastReservation = args
+	if c.reservationErr != nil {
+		return model.RegisterResult{}, c.reservationErr
+	}
 	if c.reservationResult.Mode != "" {
 		return c.reservationResult, nil
 	}
@@ -509,4 +516,19 @@ func requestJSON(handler http.Handler, method, path, body string, cookie *http.C
 	recorder := httptest.NewRecorder()
 	handler.ServeHTTP(recorder, req)
 	return recorder
+}
+
+func TestReserveForwardsEvictHolders(t *testing.T) {
+	server, client, serverID := newAuthzServer(t)
+	cookie := testSessionCookie(t, server, "alice", RoleUser)
+	reserve := func() *httptest.ResponseRecorder {
+		return requestJSON(server.routes(), http.MethodPost, "/api/servers/"+serverID+"/reservations", `{"gpus":[0],"evict_holders":["bob"]}`, cookie)
+	}
+	if response := reserve(); response.Code != http.StatusCreated || !slices.Equal(client.lastReservation.EvictHolders, []string{"bob"}) {
+		t.Fatalf("status = %d, forwarded = %+v", response.Code, client.lastReservation)
+	}
+	client.reservationErr = errors.New(`unknown register argument "evict_holders"`)
+	if response := reserve(); response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "too old to evict a claim") {
+		t.Fatalf("status = %d, body = %s", response.Code, response.Body)
+	}
 }

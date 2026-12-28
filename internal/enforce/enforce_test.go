@@ -1575,26 +1575,20 @@ func TestSoftClaimReleasesWhenOriginalDockerRuntimeDisappears(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var released bool
+	// The old claim ends before the surviving container of the same holder makes
+	// its own, so the store never merges the two.
+	var actions []string
 	for _, decision := range decisions {
-		if decision.Action == "claim" {
-			t.Fatalf("new runtime inherited stale claim in the same pass: %+v", decisions)
+		actions = append(actions, decision.Action)
+		if decision.Action == "release_claim" && decision.ClaimID != "claim_old" {
+			t.Fatalf("released the wrong claim: %+v", decision)
 		}
-		if decision.Action == "release_claim" && decision.ClaimID == "claim_old" {
-			released = true
+		if decision.Action == "claim" && (decision.Claim.ID != "" || decision.Claim.RuntimeContainerID != newContainer) {
+			t.Fatalf("new claim inherited the stale one: %+v", decision.Claim)
 		}
 	}
-	if !released {
-		t.Fatalf("stale runtime claim was not released: %+v", decisions)
-	}
-
-	state.SoftClaims = nil
-	decisions, err = authz.Enforce(context.Background(), state, []model.GPUProcess{gpuProcess(0, 20)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(decisions) == 0 || decisions[0].Action != "claim" || decisions[0].Claim.RuntimeContainerID != newContainer {
-		t.Fatalf("new runtime did not establish an identity-bound claim: %+v", decisions)
+	if got := strings.Join(actions, ","); got != "release_claim,claim,allow" {
+		t.Fatalf("actions = %s, want release_claim,claim,allow", got)
 	}
 }
 

@@ -15,6 +15,8 @@ const (
 	maxRunCommandBytes = 256 << 10
 	maxRunEnvEntries   = 4096
 	maxRunEnvBytes     = 512 << 10
+
+	maxEvictHoldersBytes = 64 << 10
 )
 
 func decodeRegisterArgs(raw json.RawMessage) (protocol.RegisterArgs, error) {
@@ -41,6 +43,8 @@ func decodeRegisterArgs(raw json.RawMessage) (protocol.RegisterArgs, error) {
 			return decoder.Decode(&args.StartsAt)
 		case "expires_at":
 			return decoder.Decode(&args.ExpiresAt)
+		case "evict_holders":
+			return decodeBoundedStringArray(decoder, &args.EvictHolders, maxGPUsPerRequest, maxEvictHoldersBytes, "evict_holders")
 		default:
 			return fmt.Errorf("unknown register argument %q", field)
 		}

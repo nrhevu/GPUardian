@@ -1,11 +1,13 @@
 package enforce
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -315,47 +317,47 @@ func (a Authorizer) enforce(ctx context.Context, state model.State, processes []
 		byGPU[gpuProcess.GPU] = append(byGPU[gpuProcess.GPU], view)
 	}
 
-	for gpu, views := range byGPU {
-		if err := ctx.Err(); err != nil {
-			return decisions, errors.Join(append(enforcementErrors, err)...)
-		}
+	claims, unsettled, err := a.settleClaims(ctx, state, byGPU, &decisions, now)
+	if err != nil {
+		enforcementErrors = append(enforcementErrors, err)
+	}
+	state.SoftClaims = claims
+
+	enforceGPU := func(gpu int, views []processView, held bool) error {
 		reservations := activeReservationsForGPU(state.Reservations, gpu, now)
-		if len(reservations) > 0 {
-			if err := a.enforceHard(ctx, state, gpu, reservations, views, &decisions, targeted, now); err != nil {
-				enforcementErrors = append(enforcementErrors, err)
-			}
-			continue
-		}
 		leases := activeLeasesForGPU(state.Leases, gpu, now)
-		if len(leases) > 0 {
-			if err := a.enforceLegacyLeases(ctx, state, gpu, leases, views, &decisions, targeted, now); err != nil {
-				enforcementErrors = append(enforcementErrors, err)
-			}
-			continue
+		claims := activeSoftClaimsForGPU(state, gpu, now)
+		if held != (len(reservations)+len(leases)+len(claims) > 0) {
+			return nil
 		}
-		if err := a.enforceSoft(ctx, state, gpu, views, &decisions, targeted, now); err != nil {
-			enforcementErrors = append(enforcementErrors, err)
+		switch {
+		case len(reservations) > 0:
+			return a.enforceHard(ctx, state, gpu, reservations, views, &decisions, targeted, now)
+		case len(leases) > 0:
+			return a.enforceLegacyLeases(ctx, state, gpu, leases, views, &decisions, targeted, now)
+		case len(claims) > 0:
+			return a.enforceClaim(ctx, state, claims[0], views, &decisions, targeted, now)
+		case unsettled[gpu]:
+			for _, view := range views {
+				if !view.Bypassed {
+					decisions = append(decisions, Decision{Process: view.Process, Info: view.Info, Action: "skip", Reason: "claimed runtime disappeared; releasing claim"})
+				}
+			}
+			return nil
+		default:
+			return a.claimFreeGPU(ctx, state, gpu, views, &decisions, targeted, now)
 		}
 	}
-
-	for _, claim := range state.SoftClaims {
-		if err := ctx.Err(); err != nil {
-			return decisions, errors.Join(append(enforcementErrors, err)...)
-		}
-		matching, err := a.claimHasMatchingProcess(ctx, state, claim, byGPU[claim.GPU], now)
-		if err != nil {
-			enforcementErrors = append(enforcementErrors, err)
-			continue
-		}
-		if !matching {
-			decisions = append(decisions, Decision{Action: "release_claim", ClaimID: claim.ID, Reason: "claimed GPU has no matching process"})
-			a.audit(model.AuditEvent{
-				Time:    now.UTC(),
-				Kind:    "claim_released",
-				Message: "claimed GPU released after authorized process disappeared",
-				GPU:     claim.GPU,
-				User:    claim.Holder,
-			})
+	// GPUs that someone holds come first, so a process stopped on one of them
+	// does not claim a free GPU in the same pass.
+	for _, held := range []bool{true, false} {
+		for gpu, views := range byGPU {
+			if err := ctx.Err(); err != nil {
+				return decisions, errors.Join(append(enforcementErrors, err)...)
+			}
+			if err := enforceGPU(gpu, views, held); err != nil {
+				enforcementErrors = append(enforcementErrors, err)
+			}
 		}
 	}
 
@@ -861,76 +863,101 @@ func (a Authorizer) enforceLegacyLeases(ctx context.Context, state model.State, 
 	return errors.Join(enforcementErrors...)
 }
 
-func (a Authorizer) enforceSoft(ctx context.Context, state model.State, gpu int, views []processView, decisions *[]Decision, targeted map[int]bool, now time.Time) error {
-	var enforcementErrors []error
-	claims := activeSoftClaimsForGPU(state, gpu, now)
-	claimMatches := false
-	if len(claims) > 0 {
-		var err error
-		claimMatches, err = a.claimHasMatchingProcess(ctx, state, claims[0], views, now)
+// settleClaims checks each claim against the processes on its GPU, before any
+// GPU is decided. A claim whose runtime is gone ends. If its holder still has
+// another process on the GPU, that process gets a new claim at once, so nobody
+// else can take the GPU in between.
+//
+// It returns the claims in force, and the GPUs where a claim ended without a
+// successor or could not be checked. Nobody claims those GPUs in this pass.
+func (a Authorizer) settleClaims(ctx context.Context, state model.State, byGPU map[int][]processView, decisions *[]Decision, now time.Time) ([]model.SoftClaim, map[int]bool, error) {
+	var inForce []model.SoftClaim
+	unsettled := make(map[int]bool)
+	var settleErrors []error
+	for _, claim := range state.SoftClaims {
+		views := byGPU[claim.GPU]
+		matching, err := a.claimHasMatchingProcess(ctx, state, claim, views, now)
+		if matching {
+			inForce = append(inForce, claim)
+			continue
+		}
+		var successor *model.SoftClaim
+		if err == nil && len(activeReservationsForGPU(state.Reservations, claim.GPU, now)) == 0 && len(activeLeasesForGPU(state.Leases, claim.GPU, now)) == 0 {
+			successor, err = a.claimFor(ctx, state, claim.GPU, claim.TokenHash, views, now)
+		}
 		if err != nil {
-			return err
+			unsettled[claim.GPU] = true
+			settleErrors = append(settleErrors, err)
+			continue
 		}
-	}
-	if len(claims) > 0 && claimMatches {
-		claim := claims[0]
-		tokenFilter := map[string]bool{claim.TokenHash: true}
-		for _, view := range views {
-			if err := ctx.Err(); err != nil {
-				return errors.Join(append(enforcementErrors, err)...)
-			}
-			if view.Bypassed {
-				continue
-			}
-			auth, ok, err := a.matchAnyAuthorization(ctx, state, gpu, view.Info, tokenFilter, model.TokenModeClaimed, now)
-			if err != nil {
-				return err
-			}
-			if ok {
-				*decisions = append(*decisions, Decision{
-					Process:   view.Process,
-					Info:      view.Info,
-					Action:    "allow",
-					Reason:    "claimed",
-					AuthID:    auth.ID,
-					ClaimID:   claim.ID,
-					Holder:    auth.Holder,
-					TokenHash: auth.TokenHash,
-				})
-				continue
-			}
-			reason := fmt.Sprintf("unauthorized GPU access on gpu=%d pid=%d; gpu is claimed by %s", gpu, view.Process.PID, claim.Holder)
-			if err := a.killOnce(decisions, targeted, view, reason, "", claim.AuthorizationID, claim.Holder, claim.TokenHash, now); err != nil {
-				enforcementErrors = append(enforcementErrors, err)
-			}
+		*decisions = append(*decisions, Decision{Action: "release_claim", ClaimID: claim.ID, Reason: "claimed GPU has no matching process"})
+		a.audit(model.AuditEvent{
+			Time:    now.UTC(),
+			Kind:    "claim_released",
+			Message: "claimed GPU released after authorized process disappeared",
+			GPU:     claim.GPU,
+			User:    claim.Holder,
+		})
+		if successor == nil {
+			unsettled[claim.GPU] = true
+			continue
 		}
-		return errors.Join(enforcementErrors...)
+		a.recordClaim(*successor, decisions, now)
+		inForce = append(inForce, *successor)
 	}
-	if len(claims) > 0 {
-		// Do not let another process that happens to match the same authorization
-		// inherit a claim whose concrete runtime has disappeared. The stale claim
-		// is released at the end of this enforcement pass; a surviving workload
-		// may establish a fresh claim on the next pass.
-		for _, view := range views {
-			if view.Bypassed {
-				continue
-			}
-			*decisions = append(*decisions, Decision{
-				Process: view.Process,
-				Info:    view.Info,
-				Action:  "skip",
-				Reason:  "claimed runtime disappeared; releasing claim",
-			})
-		}
-		return nil
-	}
+	return inForce, unsettled, errors.Join(settleErrors...)
+}
 
-	type authorizedView struct {
-		view processView
-		auth model.Authorization
+// claimFor returns a new claim on gpu for a process of the key tokenHash, or nil
+// if none is there. It fails only when a process that no key is known to
+// authorize might be that key's.
+func (a Authorizer) claimFor(ctx context.Context, state model.State, gpu int, tokenHash string, views []processView, now time.Time) (*model.SoftClaim, error) {
+	var resolutionErrors []error
+	for _, view := range views {
+		if view.Bypassed {
+			continue
+		}
+		// A process that another key authorizes must not hold up the GPU because
+		// this key's rules cannot be resolved, so look for any key first.
+		auth, known, _ := a.matchAnyAuthorization(ctx, state, gpu, view.Info, nil, model.TokenModeClaimed, now)
+		if !known || auth.TokenHash != tokenHash {
+			own, ok, err := a.matchAnyAuthorization(ctx, state, gpu, view.Info, map[string]bool{tokenHash: true}, model.TokenModeClaimed, now)
+			if !ok {
+				if err != nil && !known {
+					resolutionErrors = append(resolutionErrors, err)
+				}
+				continue
+			}
+			auth = own
+		}
+		claim := newSoftClaim(gpu, auth, view.Info, now)
+		return &claim, nil
 	}
-	var authorized []authorizedView
-	var unauthorized []processView
+	return nil, errors.Join(resolutionErrors...)
+}
+
+func newSoftClaim(gpu int, auth model.Authorization, info model.ProcInfo, now time.Time) model.SoftClaim {
+	claim := model.SoftClaim{
+		GPU:             gpu,
+		TokenHash:       auth.TokenHash,
+		AuthorizationID: auth.ID,
+		Holder:          auth.Holder,
+		CreatedAt:       now.UTC(),
+		UpdatedAt:       now.UTC(),
+	}
+	setSoftClaimRuntimeIdentity(&claim, auth, info)
+	return claim
+}
+
+func (a Authorizer) recordClaim(claim model.SoftClaim, decisions *[]Decision, now time.Time) {
+	*decisions = append(*decisions, Decision{Action: "claim", Reason: "claimed", AuthID: claim.AuthorizationID, Holder: claim.Holder, TokenHash: claim.TokenHash, Claim: claim})
+	a.audit(model.AuditEvent{Time: now.UTC(), Kind: "claim", Message: "GPU claimed", GPU: claim.GPU, User: claim.Holder})
+}
+
+// enforceClaim keeps a claimed GPU for the claim's holder.
+func (a Authorizer) enforceClaim(ctx context.Context, state model.State, claim model.SoftClaim, views []processView, decisions *[]Decision, targeted map[int]bool, now time.Time) error {
+	tokenFilter := map[string]bool{claim.TokenHash: true}
+	var enforcementErrors []error
 	for _, view := range views {
 		if err := ctx.Err(); err != nil {
 			return errors.Join(append(enforcementErrors, err)...)
@@ -938,59 +965,98 @@ func (a Authorizer) enforceSoft(ctx context.Context, state model.State, gpu int,
 		if view.Bypassed {
 			continue
 		}
+		auth, ok, err := a.matchAnyAuthorization(ctx, state, claim.GPU, view.Info, tokenFilter, model.TokenModeClaimed, now)
+		if err != nil {
+			*decisions = append(*decisions, Decision{Process: view.Process, Info: view.Info, Action: "skip", Reason: "authorization resolution unavailable"})
+			enforcementErrors = append(enforcementErrors, err)
+			continue
+		}
+		if ok {
+			*decisions = append(*decisions, Decision{
+				Process:   view.Process,
+				Info:      view.Info,
+				Action:    "allow",
+				Reason:    "claimed",
+				AuthID:    auth.ID,
+				ClaimID:   claim.ID,
+				Holder:    auth.Holder,
+				TokenHash: auth.TokenHash,
+			})
+			continue
+		}
+		reason := fmt.Sprintf("unauthorized GPU access on gpu=%d pid=%d; gpu is claimed by %s", claim.GPU, view.Process.PID, claim.Holder)
+		if err := a.killOnce(decisions, targeted, view, reason, "", claim.AuthorizationID, claim.Holder, claim.TokenHash, now); err != nil {
+			enforcementErrors = append(enforcementErrors, err)
+		}
+	}
+	return errors.Join(enforcementErrors...)
+}
+
+// claimFreeGPU gives a GPU nobody holds to an authorized process on it, if any,
+// and stops the others. A holder whose reservation just ended comes first.
+func (a Authorizer) claimFreeGPU(ctx context.Context, state model.State, gpu int, views []processView, decisions *[]Decision, targeted map[int]bool, now time.Time) error {
+	if tokenHash := endedReservationToken(state.Reservations, gpu, now); tokenHash != "" {
+		staying := slices.DeleteFunc(slices.Clone(views), func(view processView) bool {
+			return targeted[view.Process.PID] && !a.DryRun
+		})
+		claim, err := a.claimFor(ctx, state, gpu, tokenHash, staying, now)
+		if err != nil {
+			return err
+		}
+		if claim != nil {
+			a.recordClaim(*claim, decisions, now)
+			return a.enforceClaim(ctx, state, *claim, views, decisions, targeted, now)
+		}
+	}
+	type candidate struct {
+		view processView
+		auth model.Authorization
+		// signalled is set for a process already told to stop. It gets the GPU
+		// only when no other authorized process wants it.
+		signalled bool
+	}
+	var candidates []candidate
+	var others []processView
+	for _, view := range views {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if view.Bypassed {
+			continue
+		}
+		if targeted[view.Process.PID] && !a.DryRun {
+			others = append(others, view)
+			continue
+		}
 		auth, ok, err := a.matchAnyAuthorization(ctx, state, gpu, view.Info, nil, model.TokenModeClaimed, now)
 		if err != nil {
 			return err
 		}
 		if ok {
-			authorized = append(authorized, authorizedView{view: view, auth: auth})
+			candidates = append(candidates, candidate{view: view, auth: auth, signalled: a.Terminations.awaiting(view.Process.PID, view.Info.StartTime)})
 		} else {
-			unauthorized = append(unauthorized, view)
+			others = append(others, view)
 		}
 	}
-	if len(authorized) == 0 {
-		for _, view := range unauthorized {
+	if len(candidates) == 0 {
+		for _, view := range others {
 			*decisions = append(*decisions, Decision{Process: view.Process, Info: view.Info, Action: "skip", Reason: "gpu has no active claimed authorization"})
 		}
 		return nil
 	}
-	claimAuth := authorized[0].auth
-	claim := model.SoftClaim{
-		GPU:             gpu,
-		TokenHash:       claimAuth.TokenHash,
-		AuthorizationID: claimAuth.ID,
-		Holder:          claimAuth.Holder,
-		CreatedAt:       now.UTC(),
-		UpdatedAt:       now.UTC(),
-	}
-	setSoftClaimRuntimeIdentity(&claim, claimAuth, authorized[0].view.Info)
-	*decisions = append(*decisions, Decision{Action: "claim", Reason: "claimed", AuthID: claimAuth.ID, Holder: claimAuth.Holder, TokenHash: claimAuth.TokenHash, Claim: claim})
-	a.audit(model.AuditEvent{Time: now.UTC(), Kind: "claim", Message: "GPU claimed", GPU: gpu, User: claimAuth.Holder})
-	for _, item := range authorized {
-		if item.auth.TokenHash == claimAuth.TokenHash {
-			*decisions = append(*decisions, Decision{
-				Process:   item.view.Process,
-				Info:      item.view.Info,
-				Action:    "allow",
-				Reason:    "claimed",
-				AuthID:    item.auth.ID,
-				Holder:    item.auth.Holder,
-				TokenHash: item.auth.TokenHash,
-			})
-			continue
+	// The process that started first wins, whatever order the SMI tool uses.
+	winner := slices.MinFunc(candidates, func(left, right candidate) int {
+		if left.signalled != right.signalled {
+			if left.signalled {
+				return 1
+			}
+			return -1
 		}
-		reason := fmt.Sprintf("unauthorized GPU access on gpu=%d pid=%d; gpu is claimed by %s", gpu, item.view.Process.PID, claimAuth.Holder)
-		if err := a.killOnce(decisions, targeted, item.view, reason, "", claimAuth.ID, claimAuth.Holder, claimAuth.TokenHash, now); err != nil {
-			enforcementErrors = append(enforcementErrors, err)
-		}
-	}
-	for _, view := range unauthorized {
-		reason := fmt.Sprintf("unauthorized GPU access on gpu=%d pid=%d; gpu is claimed by %s", gpu, view.Process.PID, claimAuth.Holder)
-		if err := a.killOnce(decisions, targeted, view, reason, "", claimAuth.ID, claimAuth.Holder, claimAuth.TokenHash, now); err != nil {
-			enforcementErrors = append(enforcementErrors, err)
-		}
-	}
-	return errors.Join(enforcementErrors...)
+		return cmp.Compare(left.view.Info.StartTime, right.view.Info.StartTime)
+	})
+	claim := newSoftClaim(gpu, winner.auth, winner.view.Info, now)
+	a.recordClaim(claim, decisions, now)
+	return a.enforceClaim(ctx, state, claim, views, decisions, targeted, now)
 }
 
 func (a Authorizer) kill(decisions *[]Decision, view processView, reason, leaseID, authID, holder, tokenHash string, now time.Time) error {
@@ -1509,6 +1575,23 @@ func activeReservationsForGPU(reservations []model.Reservation, gpu int, now tim
 		}
 	}
 	return out
+}
+
+// endedReservationToken returns the key of the last reservation on gpu that has
+// ended but is still in the state. The daemon keeps one for the first pass after
+// its end. A GPU lease does not count: its workloads stop when it ends.
+func endedReservationToken(reservations []model.Reservation, gpu int, now time.Time) string {
+	var last model.Reservation
+	for _, reservation := range reservations {
+		startsAt := model.ReservationStartsAt(reservation)
+		if reservation.GPU != gpu || reservation.LeaseID != "" || model.ReservationActiveAt(reservation, now) || now.Before(startsAt) {
+			continue
+		}
+		if last.TokenHash == "" || startsAt.After(model.ReservationStartsAt(last)) {
+			last = reservation
+		}
+	}
+	return last.TokenHash
 }
 
 func activeSoftClaimsForGPU(state model.State, gpu int, now time.Time) []model.SoftClaim {

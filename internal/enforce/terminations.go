@@ -111,7 +111,7 @@ func (a Authorizer) stagedKiller() (StagedKiller, bool) {
 // pass. Call it once per pass, after stale-scope eviction and enforcement,
 // with all of that pass's decisions:
 //   - a process the pass allowed (for example after a new bypass or
-//     authorization) is spared;
+//     authorization) and stopped on no other GPU is spared;
 //   - a process that exited, or whose PID now belongs to another process, is
 //     confirmed killed;
 //   - a process still alive after the grace period receives SIGKILL once its
@@ -130,9 +130,14 @@ func (a Authorizer) EscalateTerminations(ctx context.Context, state model.State,
 		return nil
 	}
 	allowed := make(map[terminationKey]bool)
+	stopped := make(map[terminationKey]bool)
 	for _, decision := range decisions {
-		if decision.Action == "allow" && decision.Process.PID > 0 {
-			allowed[terminationKey{pid: decision.Process.PID, startTime: decision.Info.StartTime}] = true
+		key := terminationKey{pid: decision.Process.PID, startTime: decision.Info.StartTime}
+		switch decision.Action {
+		case "allow":
+			allowed[key] = true
+		case "kill":
+			stopped[key] = true
 		}
 	}
 	now := a.now()
@@ -143,7 +148,7 @@ func (a Authorizer) EscalateTerminations(ctx context.Context, state model.State,
 			break
 		}
 		request := entry.request
-		if allowed[entry.key] {
+		if allowed[entry.key] && !stopped[entry.key] {
 			a.Terminations.remove(entry.key)
 			a.auditTermination(request, "kill_cancelled", "SIGKILL cancelled; process is now authorized", now)
 			continue
