@@ -375,13 +375,13 @@
 
 .history-table {
   display: grid;
-  min-width: 1060px;
+  min-width: 1080px;
 }
 
 .history-table-head,
 .history-table-row {
   display: grid;
-  grid-template-columns: minmax(180px, 1.5fr) 90px minmax(90px, .7fr) minmax(170px, 1.2fr) 70px 90px 60px 140px;
+  grid-template-columns: minmax(160px, 1.5fr) 90px minmax(200px, 1fr) minmax(150px, 1fr) 70px 90px 60px 140px;
   gap: 12px;
   align-items: center;
 }
@@ -467,6 +467,11 @@
   gap: 2px;
 }
 
+.history-table-row .history-owner {
+  display: block;
+}
+
+.history-table-row .history-owner,
 .history-table-row strong,
 .history-table-row small {
   overflow: hidden;
