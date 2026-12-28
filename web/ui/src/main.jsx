@@ -2277,7 +2277,7 @@ const HistoryRow = memo(function HistoryRow({ session, onOpen }) {
     <button className="history-table-row" onClick={() => onOpen(session.id)}>
       <span><strong>{session.purpose || "Reservation"}</strong><small>{session.server_name}</small></span>
       <span><em className={`history-type ${session.kind === "claimed_run" ? "claimed" : "reservation"}`}>{session.kind === "claimed_run" ? "Claimed" : "Reservation"}</em></span>
-      <span>{session.owner}</span>
+      <span className="history-owner" title={session.owner}>{session.owner}</span>
       <span>{compactDateTime(session.starts_at)}<small>to {compactDateTime(session.expires_at)}</small></span>
       <span>{session.gpus?.join(", ") || "—"}</span>
       <span>{utilization == null ? "—" : `${utilization.toFixed(1)}%`}</span>
