@@ -54,6 +54,12 @@ def build_parser() -> argparse.ArgumentParser:
     reserve.add_argument("--starts-at", help="RFC3339 start time.")
     reserve.add_argument("--expires-at", help="RFC3339 end time.")
     reserve.add_argument("--mode", help="Optional reservation mode supported by the node.")
+    reserve.add_argument(
+        "--evict-holder",
+        action="append",
+        metavar="USER",
+        help="Stop this user's claimed jobs on the GPUs when the reservation starts now. Repeatable.",
+    )
     reserve.set_defaults(handler=_reserve)
 
     revoke = commands.add_parser("revoke", help="Revoke a reservation or authorization.")
@@ -298,6 +304,7 @@ def _reserve(client: GpuardianClient, args: argparse.Namespace) -> Any:
             starts_at=args.starts_at,
             expires_at=args.expires_at,
             mode=args.mode,
+            evict_holders=args.evict_holder,
         ),
     )
 

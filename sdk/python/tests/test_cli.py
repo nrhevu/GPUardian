@@ -150,6 +150,8 @@ class CLITests(unittest.TestCase):
                 "training",
                 "--ttl",
                 "2h",
+                "--evict-holder",
+                "bob",
             ]
         )
 
@@ -160,6 +162,7 @@ class CLITests(unittest.TestCase):
         self.assertEqual(call[0:2], ("create_reservation", "srv_beta"))
         self.assertEqual(call[2]["gpus"], [2, 3])
         self.assertEqual(call[2]["purpose"], "training")
+        self.assertEqual(call[2]["evict_holders"], ["bob"])
 
     def test_allow_dispatches_selected_scope(self):
         cases = (

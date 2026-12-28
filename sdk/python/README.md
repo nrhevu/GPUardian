@@ -38,6 +38,10 @@ reservation = client.create_reservation(
 client.close()
 ```
 
+A reservation that starts now fails with `gpu N is busy: claimed by <user>`
+while that user's claimed job runs there. Pass `evict_holders=["<user>"]` to
+stop the job and take the GPU.
+
 Grant only the scopes the application needs. The plaintext token is shown
 once, stored only as a hash by the gateway, expires automatically, and can be
 revoked without changing the account password.

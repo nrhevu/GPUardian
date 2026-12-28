@@ -703,6 +703,9 @@ func (s *Server) handleServerAction(w http.ResponseWriter, r *http.Request) {
 			if preparedSessionID != "" {
 				_ = s.History.DropProvisioningSession(r.Context(), preparedSessionID)
 			}
+			if len(args.EvictHolders) > 0 && strings.Contains(err.Error(), `unknown register argument "evict_holders"`) {
+				err = errors.New("this node's GPUardian is too old to evict a claim; update it or reserve a later start time")
+			}
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}

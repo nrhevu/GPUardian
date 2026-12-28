@@ -13,6 +13,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -465,7 +466,7 @@ func (s *Server) dispatch(ctx context.Context, p peer, req protocol.Request) (an
 			presample := s.freshProcessSample(ctx, now, args.GPUs, startsAt, expiresAt)
 			s.enforceMu.Lock()
 			defer s.enforceMu.Unlock()
-			if err := s.ensureGPUsCanReserveWindowSampled(ctx, args.GPUs, startsAt, expiresAt, presample); err != nil {
+			if err := s.ensureGPUsCanReserveWindowSampled(ctx, args, startsAt, expiresAt, presample); err != nil {
 				return nil, err
 			}
 			var secret, groupID string
@@ -1357,13 +1358,15 @@ func (s *Server) sampleProcessesSince(ctx context.Context, requested time.Time) 
 }
 
 func (s *Server) ensureGPUsCanReserveWindow(ctx context.Context, gpus []int, startsAt, expiresAt time.Time) error {
-	return s.ensureGPUsCanReserveWindowSampled(ctx, gpus, startsAt, expiresAt, nil)
+	return s.ensureGPUsCanReserveWindowSampled(ctx, protocol.RegisterArgs{GPUs: gpus}, startsAt, expiresAt, nil)
 }
 
 // ensureGPUsCanReserveWindowSampled is ensureGPUsCanReserveWindow with an
 // optional sample taken before the caller acquired enforceMu; a nil presample
-// samples here.
-func (s *Server) ensureGPUsCanReserveWindowSampled(ctx context.Context, gpus []int, startsAt, expiresAt time.Time, presample *processSample) error {
+// samples here. It reads the GPUs, the reserving key, and the holders whose
+// claims may be evicted from args.
+func (s *Server) ensureGPUsCanReserveWindowSampled(ctx context.Context, args protocol.RegisterArgs, startsAt, expiresAt time.Time, presample *processSample) error {
+	gpus := args.GPUs
 	if err := s.validateConfiguredGPUs(gpus); err != nil {
 		return err
 	}
@@ -1409,17 +1412,49 @@ func (s *Server) ensureGPUsCanReserveWindowSampled(ctx context.Context, gpus []i
 	if err != nil {
 		return fmt.Errorf("GPU process list: %w", err)
 	}
+	ownTokenHash := ""
+	if strings.TrimSpace(args.UserKeyID) != "" {
+		if token, err := s.Store.ManagedTokenByID(args.UserKeyID, now); err == nil {
+			ownTokenHash = token.Hash
+		}
+	}
 	auth := s.authorizer()
+	var conflicts []string
 	for _, gpu := range gpus {
 		busy, err := auth.BusyProcessesForGPU(ctx, state, processes, gpu)
 		if err != nil {
 			return err
 		}
-		if len(busy) > 0 {
-			return fmt.Errorf("gpu %d is busy", gpu)
+		if len(busy) == 0 {
+			continue
+		}
+		claim, claimed := liveClaim(state.SoftClaims, gpu, busy)
+		switch {
+		case !claimed:
+			conflicts = append(conflicts, fmt.Sprintf("gpu %d is busy", gpu))
+		case claim.TokenHash != ownTokenHash && !slices.Contains(args.EvictHolders, claim.Holder):
+			conflicts = append(conflicts, fmt.Sprintf("gpu %d is busy: claimed by %s", gpu, claim.Holder))
 		}
 	}
+	if len(conflicts) > 0 {
+		return errors.New(strings.Join(conflicts, "; "))
+	}
 	return nil
+}
+
+// liveClaim returns the claim on gpu whose runtime is among the busy processes.
+func liveClaim(claims []model.SoftClaim, gpu int, busy []enforce.Decision) (model.SoftClaim, bool) {
+	for _, claim := range claims {
+		if claim.GPU != gpu {
+			continue
+		}
+		for _, process := range busy {
+			if enforce.SoftClaimRuntimeMatches(claim, process.Info) {
+				return claim, true
+			}
+		}
+	}
+	return model.SoftClaim{}, false
 }
 
 func (s *Server) ensureTokenCanAuthorize(tokenHash string, token model.Token, now time.Time) error {

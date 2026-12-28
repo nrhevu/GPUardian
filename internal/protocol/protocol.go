@@ -38,6 +38,10 @@ type RegisterArgs struct {
 	TTL               string     `json:"ttl"`
 	StartsAt          *time.Time `json:"starts_at,omitempty"`
 	ExpiresAt         *time.Time `json:"expires_at,omitempty"`
+	// EvictHolders names the claim holders whose running jobs the caller agrees
+	// to stop when the reservation starts now. A claim by anyone else still
+	// refuses the reservation. Older daemons reject the field.
+	EvictHolders []string `json:"evict_holders,omitempty"`
 }
 
 type RunArgs struct {

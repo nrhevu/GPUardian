@@ -415,13 +415,20 @@ before the claim or appear later. Until a registered claimed workload actually
 uses the GPU, unrelated processes do not trigger a claim and are not evicted.
 An active reservation still takes precedence over a claim.
 
-A claim cannot be taken over. If several authorized workloads reach a free GPU
-between two enforcement passes, the process that started first gets the claim.
-If the process that made the claim exits, the GPU stays with the same holder
-while another of their authorized processes still uses it. The same applies
-when a reservation made with a managed key ends. A process that uses
-several GPUs is stopped as a whole when one of them is reserved or claimed by
-someone else, even if it may use the others.
+A reservation that starts now is refused while another user's claimed job runs
+on one of the GPUs, and the error names that user. The web UI then asks whether
+to stop the job; `gpuardian-sdk reserve --evict-holder <user>` does the same.
+Your own claimed jobs never block your reservation and keep running under it.
+GPUs used by processes without a claim stay refused. A reservation that starts
+later is accepted without a warning and stops claimed jobs at its start time.
+
+A claim cannot be taken over by another claim. If several authorized workloads
+reach a free GPU between two enforcement passes, the process that started
+first gets the claim. If the process that made the claim exits, the GPU stays
+with the same holder while another of their authorized processes still uses
+it. The same applies when a reservation made with a managed key ends. A
+process that uses several GPUs is stopped as a whole when one of them is
+reserved or claimed by someone else, even if it may use the others.
 
 Each production node must be managed by exactly one web gateway. Current
 daemons bind managed-key sync to an authority derived from the gateway's
