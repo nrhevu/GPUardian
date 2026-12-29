@@ -153,7 +153,7 @@ func searchSummarySQL(predicate string, withJobCount bool) string {
 }
 
 // SearchPage returns one keyset-paginated list page. The common unfiltered,
-// newest-first view bypasses sessionFactsCTE and uses the covering page index.
+// newest-first views bypass sessionFactsCTE.
 func (s *Store) SearchPage(ctx context.Context, expression SearchExpression, sort SearchSort, limit int, cursor SearchCursor) ([]Session, SearchCursor, error) {
 	if _, _, err := compileSearchExpression(expression); err != nil {
 		return nil, SearchCursor{}, err
@@ -168,15 +168,22 @@ func (s *Store) SearchPage(ctx context.Context, expression SearchExpression, sor
 	if limit > 100 {
 		limit = 100
 	}
-	if !searchExpressionFiltered(expression) && sortSpec.field == "starts_at" && sortSpec.direction == "desc" {
-		return s.searchDefaultPage(ctx, expression.ServerID, limit, cursor)
+	if !searchExpressionFiltered(expression) && (sortSpec.field == "starts_at" || sortSpec.field == activeFirstField) && sortSpec.direction == "desc" {
+		return s.searchDefaultPage(ctx, expression.ServerID, sortSpec.field, limit, cursor)
 	}
 	return s.searchAdvancedPage(ctx, expression, sortSpec, limit, cursor)
 }
 
-func (s *Store) searchDefaultPage(ctx context.Context, serverID string, limit int, cursor SearchCursor) ([]Session, SearchCursor, error) {
-	if cursor.ID != "" && (cursor.Field != "starts_at" || cursor.Direction != "desc" || cursor.Number == nil) {
+func (s *Store) searchDefaultPage(ctx context.Context, serverID, field string, limit int, cursor SearchCursor) ([]Session, SearchCursor, error) {
+	if cursor.ID != "" && (cursor.Field != field || cursor.Direction != "desc" || cursor.Number == nil) {
 		return nil, SearchCursor{}, invalidFilter("cursor does not match sort")
+	}
+	now := time.Now().UTC()
+	key := "r.starts_at_ms"
+	if field == activeFirstField {
+		key = fmt.Sprintf(`(r.starts_at_ms+CASE WHEN (r.kind='claimed_run' AND r.finalized_at_ms IS NULL)
+			OR (r.kind<>'claimed_run' AND r.revoked_at_ms IS NULL AND r.starts_at_ms<=%[1]d AND r.expires_at_ms>%[1]d)
+			THEN %[2]d ELSE 0 END)`, now.UnixMilli(), activeFirstOffsetMS)
 	}
 	query := `SELECT r.session_id,r.kind,r.server_id,r.server_name,r.node_id,r.owner_username,r.owner_editable,r.purpose,r.source,
 		r.created_at_ms,r.starts_at_ms,r.expires_at_ms,r.revoked_at_ms,r.finalized_at_ms,r.history_quality,0,NULL,NULL
@@ -187,10 +194,10 @@ func (s *Store) searchDefaultPage(ctx context.Context, serverID string, limit in
 		args = append(args, strings.TrimSpace(serverID))
 	}
 	if cursor.ID != "" {
-		query += " AND (r.starts_at_ms<? OR (r.starts_at_ms=? AND r.session_id<?))"
+		query += " AND (" + key + "<? OR (" + key + "=? AND r.session_id<?))"
 		args = append(args, *cursor.Number, *cursor.Number, cursor.ID)
 	}
-	query += " ORDER BY r.starts_at_ms DESC,r.session_id DESC LIMIT ?"
+	query += " ORDER BY " + key + " DESC,r.session_id DESC LIMIT ?"
 	args = append(args, limit)
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -215,10 +222,14 @@ func (s *Store) searchDefaultPage(ctx context.Context, serverID string, limit in
 	if err := s.enrichSearchSessions(ctx, sessions, true); err != nil {
 		return nil, SearchCursor{}, err
 	}
-	next := SearchCursor{Field: "starts_at", Direction: "desc"}
+	next := SearchCursor{Field: field, Direction: "desc"}
 	if len(sessions) > 0 {
-		next.ID = sessions[len(sessions)-1].ID
-		value := float64(sessions[len(sessions)-1].StartsAt.UnixMilli())
+		last := sessions[len(sessions)-1]
+		next.ID = last.ID
+		value := float64(last.StartsAt.UnixMilli())
+		if field == activeFirstField && sessionStatus(last, now) == "active" {
+			value += activeFirstOffsetMS
+		}
 		next.Number = &value
 	}
 	return sessions, next, nil
@@ -335,6 +346,15 @@ func searchExpressionUsesJobCount(expression SearchExpression) bool {
 	return false
 }
 
+// activeFirstField, sorted descending, lists active sessions before all others
+// and each part by newest start. Its sort value is the start time, raised by
+// activeFirstOffsetMS while the session is active. The offset exceeds any real
+// start time, and the sum still fits a float64 exactly.
+const (
+	activeFirstField    = "active_first"
+	activeFirstOffsetMS = 100_000_000_000_000
+)
+
 type searchSortSpec struct {
 	field      string
 	direction  string
@@ -350,7 +370,9 @@ func compileSearchSort(sort SearchSort) (searchSortSpec, error) {
 	fields := map[string]searchSortSpec{
 		"purpose":                     {expression: "LOWER(COALESCE(f.purpose,''))", kind: "text"},
 		"owner":                       {expression: "LOWER(COALESCE(f.owner_username,''))", kind: "text"},
+		"kind":                        {expression: "f.kind", kind: "text"},
 		"starts_at":                   {expression: "CAST(f.starts_at_ms AS REAL)", kind: "number"},
+		activeFirstField:              {expression: fmt.Sprintf("CAST(f.starts_at_ms+CASE WHEN f.derived_status='active' THEN %d ELSE 0 END AS REAL)", activeFirstOffsetMS), kind: "number"},
 		"gpu":                         {expression: "CAST(COALESCE(f.first_gpu,-1) AS REAL)", kind: "number"},
 		"average_utilization_percent": {expression: "COALESCE(f.utilization_integral/NULLIF(f.observed_ms,0),-1)", kind: "number"},
 		"job_count":                   {expression: "CAST(f.job_count AS REAL)", kind: "number"},
