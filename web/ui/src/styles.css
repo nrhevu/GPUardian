@@ -369,13 +369,13 @@
 
 .history-table {
   display: grid;
-  min-width: 932px;
+  min-width: 946px;
 }
 
 .history-table-head,
 .history-table-row {
   display: grid;
-  grid-template-columns: minmax(140px, 1.5fr) 90px minmax(130px, 1fr) 190px 56px 84px 48px 86px;
+  grid-template-columns: minmax(140px, 1.5fr) 90px minmax(130px, 1fr) 204px 56px 84px 48px 86px;
   gap: 12px;
   align-items: center;
 }
