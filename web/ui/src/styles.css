@@ -2167,6 +2167,36 @@ select:focus {
   font-size: 13px;
 }
 
+.fixed-key-list .key-row {
+  align-items: flex-start;
+  padding: 18px 0;
+}
+
+.fixed-key-list .key-row:first-child {
+  padding-top: 4px;
+}
+
+.fixed-key-list .key-summary {
+  display: block;
+}
+
+.fixed-key-list .key-subtitle {
+  display: block;
+  margin-top: 5px;
+}
+
+.key-title-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.key-id {
+  flex-shrink: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
 .reserved-key-detail {
   min-width: 0;
 }

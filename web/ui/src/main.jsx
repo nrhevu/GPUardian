@@ -3304,17 +3304,21 @@ function KeysView({ keys, reservations, isAdmin, onAllow, onShow, onRegenerate, 
   }));
   return (
     <section className="keys-panel">
-      <div className="key-list">
+      <div className="section-heading"><h2>Key</h2></div>
+      <div className="key-list fixed-key-list">
         {keys.map((key) => (
           <div className="key-row" key={key.id}>
-            <div className="key-summary" title={`${key.id} · version ${key.version}`}>
-              <strong>{key.owner}</strong>
-              <span className="key-subtitle">Created {formatDate(rangeDayYearFormat, key.created_at)}</span>
+            <div className="key-summary">
+              <div className="key-title-row">
+                <strong title={key.owner}>{key.owner}</strong>
+                <span className="key-id">· {key.id}</span>
+              </div>
+              <span className="key-subtitle">Version {key.version} · created {new Date(key.created_at).toLocaleDateString()}</span>
             </div>
             <div className="key-actions">
-              <button type="button" className="small-button" onClick={() => onRegenerate(key.owner)}>Regenerate</button>
               <button type="button" className="small-button" onClick={() => onShow(key.owner)}>Show key</button>
               <button type="button" className="primary-button" onClick={() => onAllow(key)}>Authorize</button>
+              <button type="button" className="danger-button" onClick={() => onRegenerate(key.owner)}>Regenerate</button>
             </div>
           </div>
         ))}
