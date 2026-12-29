@@ -438,6 +438,9 @@ func (s *Server) dispatch(ctx context.Context, p peer, req protocol.Request) (an
 			if err := s.validateConfiguredGPUs(args.GPUs); err != nil {
 				return nil, err
 			}
+			if err := s.validateListedGPUs(ctx, args.GPUs); err != nil {
+				return nil, err
+			}
 			startsAt := now
 			var expiresAt time.Time
 			if args.StartsAt != nil {
@@ -1720,6 +1723,22 @@ func (s *Server) validateConfiguredGPUs(gpus []int) error {
 			if gpu >= s.Cfg.GPUCount {
 				return fmt.Errorf("gpu %d is outside configured inventory of %d GPUs", gpu, s.Cfg.GPUCount)
 			}
+		}
+	}
+	return nil
+}
+
+// validateListedGPUs refuses a GPU the vendor tool does not list, so that a
+// reservation cannot create a GPU the node does not have. It accepts every GPU
+// when the tool gives no list, because an unreadable GPU may still exist.
+func (s *Server) validateListedGPUs(ctx context.Context, gpus []int) error {
+	devices, _ := s.devicesForRead(ctx)
+	if len(devices) == 0 {
+		return nil
+	}
+	for _, gpu := range gpus {
+		if _, ok := devices[gpu]; !ok {
+			return fmt.Errorf("gpu %d does not exist on this node", gpu)
 		}
 	}
 	return nil

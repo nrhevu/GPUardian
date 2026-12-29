@@ -29,6 +29,7 @@ const statusLabels = {
 const calendarHourHeight = 28;
 const minCalendarHours = 10;
 const scheduleLaneGap = 2;
+const scheduleLaneMinWidth = 120;
 const hourMs = 60 * 60 * 1000;
 const dayMs = 24 * hourMs;
 const historyPageSize = 50;
@@ -370,6 +371,7 @@ function App() {
   const [nodeGroupMenu, setNodeGroupMenu] = useState(null);
   const [allowTarget, setAllowTarget] = useState(null);
   const [revokeTarget, setRevokeTarget] = useState(null);
+  const [regenerateTarget, setRegenerateTarget] = useState("");
   const [scheduleTarget, setScheduleTarget] = useState(null);
   const [reserveHint, setReserveHint] = useState(null);
   const [evictPrompt, setEvictPrompt] = useState(null);
@@ -999,10 +1001,11 @@ function App() {
   const authorizations = current?.snapshot?.authorizations || emptyList;
   const isAdmin = auth.role === "admin";
   const fixedKey = fixedKeys.find((key) => sameText(key.owner, auth.user)) || null;
-  const scheduleToken = scheduleTarget
-    ? (isAdmin
-        ? (fixedKeys.find((key) => sameText(key.owner, scheduleTarget.holder)) || fixedKey)
-        : (sameText(scheduleTarget.holder, auth.user) ? fixedKey : null))
+  const canManageSchedule = scheduleTarget && (isAdmin || sameText(scheduleTarget.holder, auth.user));
+  // A service account's lease has no key of its own, so there is nothing to
+  // authorize on it.
+  const scheduleToken = canManageSchedule
+    ? fixedKeys.find((key) => sameText(key.owner, scheduleTarget.holder)) || null
     : null;
   const selectedGPUList = useMemo(() => Array.from(selectedGPUs).sort((a, b) => a - b), [selectedGPUs]);
   // GPU ids are integers; key the list on them so metric-only updates (which
@@ -1011,6 +1014,7 @@ function App() {
   const allGPUIds = useMemo(() => (gpuIDsKey ? gpuIDsKey.split(",").map(Number) : emptyList), [gpuIDsKey]);
   const allGPUsSelected =
     allGPUIds.length > 0 && allGPUIds.every((gpuId) => selectedGPUs.has(gpuId));
+  const gpuModels = Array.from(new Set(gpus.map(gpuSubtitle).filter(Boolean))).join(", ");
   const displayGPU = activeGPU ?? selectedGPUList[0] ?? gpus[0]?.id ?? 0;
 
   const selectServer = useEventCallback((id) => {
@@ -1069,7 +1073,7 @@ function App() {
   function showReservationConflictHint(conflict) {
     setReserveHint({
       title: "Schedule conflict",
-      message: `GPU ${conflict.gpus.join(", ")} already has a reservation from ${timeLabel(conflict.start)} to ${timeLabel(conflict.end)}.`,
+      message: `${scheduleGPUText(conflict.gpus)} already reserved: ${reservationTimeRangeLabel(conflict.start, conflict.end)}.`,
     });
   }
 
@@ -1318,14 +1322,10 @@ function App() {
     }
   }
 
-  async function regenerateKey(owner = auth.user) {
-    try {
-      const key = await api(`/api/keys/${encodeURIComponent(owner)}/regenerate`, { method: "POST" });
-      setSuccessKey(key.key || "");
-      await requestRefresh({ keys: true });
-    } catch (err) {
-      setError(err.message);
-    }
+  async function regenerateKey(owner) {
+    const key = await api(`/api/keys/${encodeURIComponent(owner)}/regenerate`, { method: "POST" });
+    setSuccessKey(key.key || "");
+    void requestRefresh({ keys: true });
   }
 
   async function allowKey(values) {
@@ -1443,9 +1443,9 @@ function App() {
   }
 
   const viewTitle = {
-    gpu: "GPU schedule",
+    gpu: "Schedule",
     keys: "API keys",
-    history: "GPU activity",
+    history: "History",
     users: "Users",
   }[view];
 
@@ -1458,10 +1458,7 @@ function App() {
             src="/gpuardian-icon.png"
             alt="GPUardian"
           />
-          <div className="flex min-w-0 flex-col">
-            <span className="truncate text-sm leading-tight font-semibold">GPUardian</span>
-            <span className="truncate text-[11px] leading-tight text-muted-foreground">GPU access control</span>
-          </div>
+          <span className="truncate text-sm font-semibold">GPUardian</span>
         </div>
 
         <nav className="space-y-0.5 px-2 py-3 max-md:flex max-md:gap-1 max-md:space-y-0 max-md:overflow-x-auto">
@@ -1672,16 +1669,20 @@ function App() {
         <header className="flex h-14 shrink-0 items-center gap-3 border-b bg-background px-4">
           <div className="flex min-w-0 items-center gap-2">
             <h1 className="truncate text-sm font-semibold">{viewTitle}</h1>
-            <StatusPill tone={current?.server ? nodeStatus(current, current.server.archived === true).tone : "neutral"} className="min-w-0">
-              <span className="truncate">{current?.server?.name || "No node selected"}</span>
-            </StatusPill>
-            {current?.snapshot?.dry_run === true && <DryRunBadge />}
+            {view !== "users" && (
+              <>
+                <StatusPill tone={current?.server ? nodeStatus(current, current.server.archived === true).tone : "neutral"} className="min-w-0 max-md:hidden">
+                  <span className="truncate" title={current?.server?.name}>{current?.server?.name || "No node selected"}</span>
+                </StatusPill>
+                {current?.snapshot?.dry_run === true && <DryRunBadge />}
+              </>
+            )}
           </div>
           <div className="flex-1" />
-          <div className="relative hidden max-md:block">
+          <div className={`relative hidden ${view === "users" ? "" : "max-md:block"}`}>
             <Server className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
             <select
-              className="h-9 max-w-40 rounded-md border border-input bg-card pr-7 pl-8 text-xs outline-none focus:border-ring focus:ring-2 focus:ring-accent-subtle"
+              className="node-select h-9 max-w-48 rounded-md border border-input bg-card text-xs outline-none focus:border-ring focus:ring-2 focus:ring-accent-subtle"
               value={currentServerId}
               onChange={(event) => selectServer(event.target.value)}
               aria-label="Selected node"
@@ -1763,48 +1764,39 @@ function App() {
           </div>
         </header>
 
-        {error && <div className="banner" role="alert">{error}</div>}
+        {error && <Banner text={error} onDismiss={() => setError("")} />}
         {current?.error &&
-          (current.stale ? (
-            <div className="banner banner-muted" role="status">
-              Couldn't refresh this node; showing data from {formatDate(clockTimeFormat, current.snapshot_at)}. {current.error}
-            </div>
-          ) : (
-            <div className="banner" role="alert">{current.error}</div>
-          ))}
+          (current.stale
+            ? <Banner muted text={`Showing data from ${formatDate(clockTimeFormat, current.snapshot_at)}. Refresh failed: ${current.error}`} />
+            : <Banner text={current.error} />)}
         {current?.online && !current.server?.archived && gpuReadProblem(current.snapshot) && (
-          <div className="banner" role="alert">{gpuReadProblem(current.snapshot)}</div>
+          <Banner text={gpuReadProblem(current.snapshot)} />
         )}
         {current?.server?.archived && (
-          <div className="banner banner-muted" role="status">
-            This node is archived. The gateway no longer contacts it{isAdmin ? "; right-click it in the sidebar to unarchive." : "."}
-          </div>
+          <Banner muted text={`Archived: the gateway no longer contacts this node.${isAdmin ? " Right-click it in the sidebar to unarchive." : ""}`} />
         )}
 
         {view === "gpu" ? (
           <div
             className="dashboard-grid"
             ref={dashboardRef}
-            style={{ "--inspector-width": `${inspectorWidth}px`, gridTemplateColumns: "minmax(0, 1fr) 14px var(--inspector-width)" }}
+            style={{ "--inspector-width": `${inspectorWidth}px` }}
           >
             <section className="content-panel">
               <div className="section-heading">
-                <div>
-                  <h2>Available GPUs</h2>
-                  <p className="muted">Select one or more GPUs, then reserve a schedule window.</p>
+                <div className="min-w-0">
+                  <h2>GPUs</h2>
+                  {gpuModels && <p className="muted truncate" title={gpuModels}>{gpuModels}</p>}
                 </div>
-                <div className="section-tools">
-                  <Legend />
-                  <button
-                    type="button"
-                    className={`select-all-button ${allGPUsSelected ? "active" : ""}`}
-                    aria-pressed={allGPUsSelected}
-                    onClick={selectAllGPUs}
-                  >
-                    <span className="select-all-box">{allGPUsSelected ? "✓" : ""}</span>
-                    Select All
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  className={`select-all-button ${allGPUsSelected ? "active" : ""}`}
+                  aria-pressed={allGPUsSelected}
+                  onClick={selectAllGPUs}
+                >
+                  <span className="select-all-box">{allGPUsSelected ? "✓" : ""}</span>
+                  Select all
+                </button>
               </div>
               <div className="gpu-grid">
                 {gpus.map((gpu) => (
@@ -1833,7 +1825,6 @@ function App() {
                 onOpen={setScheduleTarget}
               />
               <ReserveForm
-                owner={auth.user}
                 selected={selectedGPUList}
                 reservations={reservations}
                 onMissingSelection={showSelectGPUHint}
@@ -1850,7 +1841,7 @@ function App() {
             isAdmin={isAdmin}
             onAllow={setAllowTarget}
             onShow={showKey}
-            onRegenerate={regenerateKey}
+            onRegenerate={setRegenerateTarget}
             onOpenReservation={setScheduleTarget}
           />
         ) : view === "history" ? (
@@ -1893,7 +1884,15 @@ function App() {
         />
       )}
       {passwordOpen && <ChangePasswordModal onClose={() => setPasswordOpen(false)} onSubmit={changePassword} />}
-      {accessTokenOpen && <AccessTokenModal onClose={() => setAccessTokenOpen(false)} />}
+      {accessTokenOpen && (
+        <AccessTokenModal
+          title="Access tokens"
+          path="/api/access-tokens"
+          defaultName="My SDK client"
+          expiryOptions={[[30, "30 days"], [7, "7 days"], [90, "90 days"], [365, "1 year"]]}
+          onClose={() => setAccessTokenOpen(false)}
+        />
+      )}
       {isAdmin && userOpen && <CreateUserModal servers={servers} onClose={() => setUserOpen(false)} onSubmit={createUser} />}
       {isAdmin && serviceEditTarget && (
         <EditServiceAccountModal
@@ -1904,18 +1903,45 @@ function App() {
         />
       )}
       {isAdmin && serviceTokenTarget && (
-        <ServiceTokenModal user={serviceTokenTarget} onClose={() => setServiceTokenTarget(null)} />
+        <AccessTokenModal
+          title={`Tokens for ${serviceTokenTarget.username}`}
+          path={`/api/users/${encodeURIComponent(serviceTokenTarget.username)}/access-tokens`}
+          expiryOptions={[[0, "Never"], [90, "90 days"], [365, "1 year"]]}
+          onClose={() => setServiceTokenTarget(null)}
+        />
       )}
       {isAdmin && deleteUserTarget && (
-        <DeleteUserModal
-          user={deleteUserTarget}
+        <ConfirmModal
+          title="Delete user"
+          name={deleteUserTarget.username}
+          message={deleteUserTarget.role === "service"
+            ? "This deletes the account and its tokens, and ends its leases."
+            : "This deletes the account and its key, and stops jobs that use the key. Reservations stay until they end or are revoked."}
+          action="Delete"
+          pendingAction="Deleting"
           onClose={() => setDeleteUserTarget(null)}
           onSubmit={() => deleteUser(deleteUserTarget.username)}
         />
       )}
+      {regenerateTarget && (
+        <ConfirmModal
+          title="Regenerate key"
+          name={regenerateTarget}
+          message="The current key stops working at once. Its authorization rules are removed and the jobs using them are stopped on every node."
+          action="Regenerate"
+          pendingAction="Regenerating"
+          onClose={() => setRegenerateTarget("")}
+          onSubmit={() => regenerateKey(regenerateTarget)}
+        />
+      )}
       {revokeTarget && (
-        <RevokeModal
-          target={revokeTarget}
+        <ConfirmModal
+          title="Revoke reservation"
+          name={revokeTarget.label}
+          detail={`${scheduleGPUText(revokeTarget.gpus)} · ${reservationTimeRangeLabel(revokeTarget.start, revokeTarget.end)}`}
+          message="This ends the reservation on all of its GPUs. The key stays active."
+          action="Revoke"
+          pendingAction="Revoking"
           onClose={() => setRevokeTarget(null)}
           onSubmit={() => revokeTargetItem(revokeTarget)}
         />
@@ -1923,8 +1949,8 @@ function App() {
       {scheduleTarget && !revokeTarget && (
         <ScheduleDetailModal
           target={scheduleTarget}
-          canAuthorize={Boolean(scheduleToken) && (isAdmin || sameText(scheduleTarget.holder, auth.user))}
-          canRevoke={isAdmin || sameText(scheduleTarget.holder, auth.user)}
+          canAuthorize={Boolean(scheduleToken)}
+          canRevoke={canManageSchedule}
           onClose={() => setScheduleTarget(null)}
           onAuthorize={() => {
             setScheduleTarget(null);
@@ -2013,23 +2039,26 @@ function App() {
         />
       )}
       {deleteServerTarget && (
-        <DeleteServerModal
-          server={deleteServerTarget}
+        <ConfirmModal
+          title="Delete node"
+          name={deleteServerTarget.name}
+          message="This removes the node from the gateway. Its daemon keeps running and can be added again."
+          action="Delete"
+          pendingAction="Deleting"
           onClose={() => setDeleteServerTarget(null)}
-          onSubmit={async () => {
-            await deleteServer(deleteServerTarget.id);
-            setDeleteServerTarget(null);
-          }}
+          onSubmit={() => deleteServer(deleteServerTarget.id)}
         />
       )}
       {deleteNodeGroupTarget && (
-        <DeleteNodeGroupModal
-          group={deleteNodeGroupTarget}
+        <ConfirmModal
+          title="Delete group"
+          name={deleteNodeGroupTarget.name}
+          detail={countLabel(deleteNodeGroupTarget.node_ids.length, "node")}
+          message="Only the group is removed. Its nodes move back to the main list."
+          action="Delete"
+          pendingAction="Deleting"
           onClose={() => setDeleteNodeGroupTarget(null)}
-          onSubmit={async () => {
-            await deleteNodeGroup(deleteNodeGroupTarget.id);
-            setDeleteNodeGroupTarget(null);
-          }}
+          onSubmit={() => deleteNodeGroup(deleteNodeGroupTarget.id)}
         />
       )}
     </div>
@@ -2102,13 +2131,15 @@ const HistoryDashboard = memo(function HistoryDashboard({ summary, sessions, ser
   const errors = historyFilterErrors(filters);
   const errorByRule = new Map(errors.map((item) => [item.id, item.message]));
   const ruleCount = historyRuleCount(filters);
+  const filtered = ruleCount > 0 || Boolean(search.trim());
+  const busyScope = filtered
+    ? "Activity in the sessions matching the current search and filters."
+    : "All GPU activity seen on this node, including jobs outside reservations and claims.";
   const cards = [
     ["Reservations", summary?.reservations ?? summary?.sessions ?? 0],
-    ["Reserved GPU hours", fixedNumber(summary?.reserved_gpu_hours, 1)],
-    ["Busy GPU hours", fixedNumber(summary?.busy_gpu_hours, 1)],
-    ["Busy ratio", percentLabel(summary?.busy_ratio)],
-    ["Average utilization", percentLabel((summary?.average_utilization_percent ?? 0) / 100)],
-    ["Telemetry coverage", percentLabel(summary?.telemetry_coverage)],
+    ["Reserved GPU hours", fixedNumber(summary?.reserved_gpu_hours, 1), "Elapsed reserved time × GPU count. Future time and time after a revoke are excluded."],
+    ["Busy GPU hours", fixedNumber(summary?.busy_gpu_hours, 1), busyScope],
+    ["Average utilization", percentLabel((summary?.average_utilization_percent ?? 0) / 100), busyScope],
     ["Jobs", summary?.jobs ?? 0],
   ];
 
@@ -2175,82 +2206,74 @@ const HistoryDashboard = memo(function HistoryDashboard({ summary, sessions, ser
 
   return (
     <section className="history-page">
+      <p className="muted history-summary-note">
+        {filtered
+          ? "Totals for the current search and filters"
+          : `Last 30 days${summary?.updated_at ? ` · updated ${compactDateTime(summary.updated_at)}` : ""}`}
+      </p>
       <div className="history-summary-grid">
-        {cards.map(([label, value]) => (
-          <article className="history-summary-card" key={label}>
+        {cards.map(([label, value, hint]) => (
+          <article className="history-summary-card" key={label} title={hint}>
             <span>{label}</span><strong>{value}</strong>
           </article>
         ))}
       </div>
-      <div className="history-filter-controls">
-        <p className="muted history-metric-note">
-          {ruleCount > 0 || search.trim()
-            ? "Summary cards are recalculated for the current search and filters. "
-            : `Summary cards cover the latest 30 days and refresh once per day${summary?.updated_at ? ` (updated ${compactDateTime(summary.updated_at)})` : ""}. `}
-          Reserved GPU hours = elapsed reserved time × GPU count; future time and time after revoke are excluded.{" "}
-          {ruleCount > 0 || search.trim()
-            ? "Busy GPU hours, busy ratio, and average utilization cover the sessions matching the current search and filters."
-            : "Busy GPU hours, busy ratio, and average utilization cover all observed GPU activity on the selected node during that window, including workloads outside reservations and claims."}{" "}
-          Telemetry coverage remains reservation telemetry coverage.
-        </p>
-        {loading && <span className="muted history-filter-refreshing">Refreshing…</span>}
-        <div className="history-filter-menu" ref={filterRef}>
-          <button
-            type="button"
-            className={`small-button history-filter-button ${filterOpen ? "active" : ""}`}
-            aria-expanded={filterOpen}
-            onClick={() => setFilterOpen((current) => !current)}
-          >
-            Filters
-          </button>
-          {filterOpen && (
-            <div className="history-filter-popover">
-              <div className="history-filter-popover-head">
-                <div><strong>Session filters</strong><small>Groups use AND; rules inside a group use OR.</small></div>
-                {ruleCount > 0 && <button type="button" className="plain-button" onClick={() => onFilters({ groups: [] })}>Clear all</button>}
-              </div>
-              <div className="history-filter-groups">
-                {filters.groups.map((group, groupIndex) => (
-                  <div className="history-filter-group" key={group.id}>
-                    {groupIndex > 0 && <span className="history-filter-join">AND</span>}
-                    <div className="history-filter-group-head"><strong>Group {groupIndex + 1}</strong><span>Match any rule</span></div>
-                    {group.rules.map((rule, ruleIndex) => (
-                      <React.Fragment key={rule.id}>
-                        {ruleIndex > 0 && <span className="history-filter-or">OR</span>}
-                        <HistoryRuleEditor
-                          rule={rule}
-                          servers={servers}
-                          error={errorByRule.get(rule.id)}
-                          onChange={(nextRule) => updateRule(group.id, rule.id, nextRule)}
-                          onRemove={() => removeRule(group.id, rule.id)}
-                        />
-                      </React.Fragment>
-                    ))}
-                    <button type="button" className="history-filter-add" disabled={group.rules.length >= 8 || ruleCount >= 32} onClick={() => addRule(group.id)}>+ Add OR rule</button>
-                  </div>
-                ))}
-                {filters.groups.length === 0 && <div className="history-filter-empty">No filters. All GPU activity is shown.</div>}
-              </div>
-              <button type="button" className="small-button" disabled={filters.groups.length >= 8 || ruleCount >= 32} onClick={addGroup}>+ Add AND group</button>
-            </div>
-          )}
-        </div>
-      </div>
       <section className="history-list-panel">
-        <div className="section-heading">
-          <div><h2>GPU activity</h2><p className="muted">Reservation sessions and claimed runs are retained after they end.</p></div>
+        <div className="history-filter-controls">
           <label className="history-search w-full sm:w-72">
             <Search className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
             <input
               type="search"
               className="history-search-input"
               placeholder="Search session name…"
-              aria-label="Search GPU activity"
+              aria-label="Search history"
               maxLength={1024}
               value={searchDraft}
               onChange={(event) => setSearchDraft(event.target.value)}
             />
           </label>
+          {loading && <span className="muted history-filter-refreshing">Refreshing…</span>}
+          <div className="history-filter-menu" ref={filterRef}>
+            <button
+              type="button"
+              className={`small-button history-filter-button ${filterOpen ? "active" : ""}`}
+              aria-expanded={filterOpen}
+              onClick={() => setFilterOpen((current) => !current)}
+            >
+              {ruleCount > 0 ? `Filters (${ruleCount})` : "Filters"}
+            </button>
+            {filterOpen && (
+              <div className="history-filter-popover">
+                <div className="history-filter-popover-head">
+                  <div><strong>Session filters</strong><small>Groups use AND; rules inside a group use OR.</small></div>
+                  {ruleCount > 0 && <button type="button" className="plain-button" onClick={() => onFilters({ groups: [] })}>Clear all</button>}
+                </div>
+                <div className="history-filter-groups">
+                  {filters.groups.map((group, groupIndex) => (
+                    <div className="history-filter-group" key={group.id}>
+                      {groupIndex > 0 && <span className="history-filter-join">AND</span>}
+                      <div className="history-filter-group-head"><strong>Group {groupIndex + 1}</strong><span>Match any rule</span></div>
+                      {group.rules.map((rule, ruleIndex) => (
+                        <React.Fragment key={rule.id}>
+                          {ruleIndex > 0 && <span className="history-filter-or">OR</span>}
+                          <HistoryRuleEditor
+                            rule={rule}
+                            servers={servers}
+                            error={errorByRule.get(rule.id)}
+                            onChange={(nextRule) => updateRule(group.id, rule.id, nextRule)}
+                            onRemove={() => removeRule(group.id, rule.id)}
+                          />
+                        </React.Fragment>
+                      ))}
+                      <button type="button" className="history-filter-add" disabled={group.rules.length >= 8 || ruleCount >= 32} onClick={() => addRule(group.id)}>+ Add OR rule</button>
+                    </div>
+                  ))}
+                  {filters.groups.length === 0 && <div className="history-filter-empty">No filters.</div>}
+                </div>
+                <button type="button" className="small-button" disabled={filters.groups.length >= 8 || ruleCount >= 32} onClick={addGroup}>+ Add AND group</button>
+              </div>
+            )}
+          </div>
         </div>
         <div className="history-table-scroll">
           <div className="history-table">
@@ -2265,7 +2288,7 @@ const HistoryDashboard = memo(function HistoryDashboard({ summary, sessions, ser
               <HistorySortHeader label="Status" field="status" sort={sort} onSort={changeSort} />
             </div>
             {sessions.map((session) => <HistoryRow key={session.id} session={session} onOpen={onOpen} />)}
-            {!loading && sessions.length === 0 && <div className="empty">No GPU activity matches this search and filters.</div>}
+            {!loading && sessions.length === 0 && <div className="empty">{filtered ? "No sessions match." : "No sessions yet."}</div>}
             {nextCursor && <button type="button" className="history-load-more" disabled={loadingMore} onClick={onLoadMore}>{loadingMore ? "Loading…" : "Load more"}</button>}
           </div>
         </div>
@@ -2274,24 +2297,41 @@ const HistoryDashboard = memo(function HistoryDashboard({ summary, sessions, ser
   );
 });
 
+function historyKindLabel(session) {
+  return session.kind === "claimed_run" ? "Claimed" : "Reservation";
+}
+
+// historyWindowLabel shows when a session really ran: a revoked session ends at
+// its revoke, and a claimed run that is still going has no end yet.
+function historyWindowLabel(session) {
+  if (session.kind === "claimed_run" && session.status === "active") {
+    return `${compactDateTime(session.starts_at)} – now`;
+  }
+  return reservationTimeRangeLabel(session.starts_at, historyRevokedEarly(session) ? session.revoked_at : session.expires_at);
+}
+
+function historyWindowHint(session) {
+  return historyRevokedEarly(session) ? `Revoked; planned end ${dateTimeLabel(session.expires_at)}` : undefined;
+}
+
+function historyRevokedEarly(session) {
+  return Boolean(session.revoked_at) && new Date(session.revoked_at) > new Date(session.starts_at);
+}
+
 const HistoryRow = memo(function HistoryRow({ session, onOpen }) {
   const observed = (session.gpu_summaries || []).reduce((sum, gpu) => sum + (gpu.observed_ms || 0), 0);
   const weighted = (session.gpu_summaries || []).reduce((sum, gpu) => sum + (gpu.average_utilization_percent || 0) * (gpu.observed_ms || 0), 0);
   const utilization = observed > 0 ? weighted / observed : null;
   return (
     <button className="history-table-row" onClick={() => onOpen(session.id)}>
-      <span><strong>{session.purpose || "Reservation"}</strong><small>{session.server_name}</small></span>
-      <span><em className={`history-type ${session.kind === "claimed_run" ? "claimed" : "reservation"}`}>{session.kind === "claimed_run" ? "Claimed" : "Reservation"}</em></span>
+      <span><strong title={session.purpose}>{session.purpose || "Reservation"}</strong></span>
+      <span><em className={`history-type ${session.kind === "claimed_run" ? "claimed" : "reservation"}`}>{historyKindLabel(session)}</em></span>
       <span className="history-owner" title={session.owner}>{session.owner}</span>
-      <span>{compactDateTime(session.starts_at)}<small>to {compactDateTime(session.expires_at)}</small></span>
-      <span>{session.gpus?.join(", ") || "—"}</span>
+      <span className="history-window" title={historyWindowHint(session)}>{historyWindowLabel(session)}</span>
+      <span>{gpuRanges(session.gpus) || "—"}</span>
       <span>{utilization == null ? "—" : `${utilization.toFixed(1)}%`}</span>
       <span>{session.job_count || 0}</span>
-      <span>
-        <em className={`history-status ${session.status}`}>{session.status}</em>
-        {session.revoked_at && <small>at {compactDateTime(session.revoked_at)}</small>}
-        {session.history_quality === "partial" && <small>partial telemetry</small>}
-      </span>
+      <span><em className={`history-status ${session.status}`} title={session.history_quality === "partial" ? "Partial telemetry" : undefined}>{session.status}</em></span>
     </button>
   );
 });
@@ -2384,30 +2424,31 @@ function HistorySessionModal({ session, jobs, currentUser, onClose, onSave }) {
     <Modal title={session.purpose || (session.kind === "claimed_run" ? "Claimed run" : "Reservation session")} onClose={onClose} className="history-modal">
       <div className="history-detail">
         <div className="history-detail-meta">
-          <KeyDetail label="Type" value={session.kind === "claimed_run" ? "Claimed" : "Reservation"} />
+          <KeyDetail label="Type" value={historyKindLabel(session)} />
           <KeyDetail label="Owner" value={session.owner} />
-          <KeyDetail label="Node" value={session.server_name} />
-          <KeyDetail label="Window" value={`${dateTimeLabel(session.starts_at)} – ${dateTimeLabel(session.expires_at)}`} />
-          <KeyDetail label="GPUs" value={session.gpus?.join(", ") || "—"} />
-          <KeyDetail label="Status" value={session.status} />
-          {session.revoked_at && <KeyDetail label="Revoked at" value={dateTimeLabel(session.revoked_at)} />}
-          <KeyDetail label="Quality" value={session.history_quality} />
+          <KeyDetail label="Status" value={titleCase(session.status)} />
+          <KeyDetail label="Window" value={historyWindowLabel(session)} hint={historyWindowHint(session)} />
+          <KeyDetail label="GPUs" value={gpuRanges(session.gpus) || "—"} />
+          {session.history_quality === "partial" && <KeyDetail label="Telemetry" value="Partial" />}
         </div>
-        <div className="history-gpu-grid">
-          {(session.gpu_summaries || []).map((gpu) => (
-            <article key={gpu.gpu} className="history-gpu-card">
-              <strong>GPU {gpu.gpu}</strong>
-              <span>Busy <b>{durationLabel(gpu.busy_ms)}</b></span>
-              <span>Average <b>{gpu.average_utilization_percent == null ? "—" : `${gpu.average_utilization_percent.toFixed(1)}%`}</b></span>
-              <span>Coverage <b>{percentLabel(gpu.coverage)}</b></span>
-              <span>Average VRAM <b>{gpu.average_memory_used_bytes == null ? "—" : formatBytes(gpu.average_memory_used_bytes)}</b></span>
-              <span>Peak VRAM <b>{gpu.peak_memory_used_bytes == null ? "—" : formatBytes(gpu.peak_memory_used_bytes)}</b></span>
-            </article>
-          ))}
-        </div>
+        {(session.gpu_summaries || []).length > 0 && (
+          <div className="rules-table history-gpu-table">
+            <div className="rules-table-header"><span>GPU</span><span>Busy</span><span>Average</span><span>Peak VRAM</span></div>
+            <div className="rules-table-body">
+              {session.gpu_summaries.map((gpu) => (
+                <div className="rules-table-row" key={gpu.gpu}>
+                  <strong>{gpu.gpu}</strong>
+                  <span>{durationLabel(gpu.busy_ms)}</span>
+                  <span>{gpu.average_utilization_percent == null ? "—" : `${gpu.average_utilization_percent.toFixed(1)}%`}</span>
+                  <span>{gpu.peak_memory_used_bytes == null ? "—" : formatBytes(gpu.peak_memory_used_bytes)}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
         {timeline.length > 0 && (
           <section className="history-chart-section">
-            <h3>Recent minute utilization</h3>
+            <h3>Utilization by minute</h3>
             <div className="history-chart-frame">
               <div className="history-chart-y-axis" aria-hidden="true">
                 <span>100%</span>
@@ -2429,12 +2470,11 @@ function HistorySessionModal({ session, jobs, currentUser, onClose, onSave }) {
         )}
         {authorizationRules.length > 0 && (
           <section className="history-jobs">
-            <div className="section-heading compact"><div><h3>Authorization scopes</h3><p className="muted">Permissions active during this activity.</p></div></div>
+            <h3>Authorization rules</h3>
             <div className="rules-table history-scopes-table">
               <div className="rules-table-header">
                 <span>ID</span>
                 <span>Scope</span>
-                <span>By</span>
                 <span>Value</span>
               </div>
               <div className="rules-table-body">
@@ -2442,9 +2482,8 @@ function HistorySessionModal({ session, jobs, currentUser, onClose, onSave }) {
                   <div className="rules-table-row history-scope-row" key={scope.id || scope.displayID}>
                     <strong className="history-rule-id">{scope.displayID}</strong>
                     <span>{authorizationRuleScope(scope.mode)}</span>
-                    <span>{authorizationRuleBy(scope.mode)}</span>
                     <strong title={authorizationHistoryScopeValue(scope)}>{authorizationHistoryScopeValue(scope)}</strong>
-                    <small>{scope.holder} · {compactDateTime(scope.created_at)} → {scope.ended_at ? compactDateTime(scope.ended_at) : scope.expires_at ? compactDateTime(scope.expires_at) : "active"}{scope.end_reason ? ` · ${scope.end_reason}` : ""}</small>
+                    <small>{historyScopeWindow(scope)}{scope.end_reason ? ` · ${scope.end_reason}` : ""}</small>
                   </div>
                 ))}
               </div>
@@ -2452,7 +2491,7 @@ function HistorySessionModal({ session, jobs, currentUser, onClose, onSave }) {
           </section>
         )}
         <section className="history-jobs">
-          <div className="section-heading compact"><div><h3>Observed jobs</h3><p className="muted">Full command lines are visible to every signed-in user and may contain sensitive arguments.</p></div></div>
+          <div><h3>Jobs</h3><p className="muted">Commands are visible to all users.</p></div>
           {jobs.map((job) => (
             <article className="history-job" key={job.id}>
               <div>
@@ -2460,27 +2499,48 @@ function HistorySessionModal({ session, jobs, currentUser, onClose, onSave }) {
                   job={job}
                   rule={authorizationRulesByID.get(job.authorization_scope_id) || authorizationRules.find((scope) => scope.mode === job.mode && scope.selector === job.authorization_selector)}
                 />
-                <span>{job.gpus?.length ? `GPU ${job.gpus.join(", ")}` : "No GPU observed"}</span>
+                <span>{scheduleGPUText(job.gpus)}</span>
               </div>
-              <pre className="history-job-command"><code>{job.command?.join(" ") || "—"}</code></pre>
-              <small>{job.started_at ? compactDateTime(job.started_at) : "unknown start"}{job.start_precision ? ` (${job.start_precision})` : ""} → {job.finished_at ? compactDateTime(job.finished_at) : "running"}{job.finish_precision ? ` (${job.finish_precision})` : ""}{job.exit_code != null ? ` · exit ${job.exit_code}` : ""}{job.reason ? ` · ${job.reason}` : ""}</small>
+              <HistoryCommand text={job.command?.join(" ") || "—"} />
+              <small>{job.started_at ? compactDateTime(job.started_at) : "unknown start"} – {job.finished_at ? compactDateTime(job.finished_at) : "running"}{job.exit_code != null ? ` · exit ${job.exit_code}` : ""}{job.reason ? ` · ${job.reason}` : ""}</small>
             </article>
           ))}
-          {jobs.length === 0 && <div className="empty">No authorized jobs were observed in this activity.</div>}
+          {jobs.length === 0 && <div className="empty">No jobs were seen.</div>}
         </section>
-        <HistoryResultForm result={session.result || { version: 0 }} canEdit={canEdit} onSave={onSave} />
+        {canEdit
+          ? <HistoryResultForm result={session.result || { version: 0 }} onSave={onSave} />
+          : <HistoryResult result={session.result} />}
       </div>
     </Modal>
+  );
+}
+
+function historyScopeWindow(scope) {
+  const end = scope.ended_at || scope.expires_at;
+  return `${compactDateTime(scope.created_at)} – ${end ? compactDateTime(end) : "now"}`;
+}
+
+// HistoryCommand keeps a long command line to two lines until it is expanded.
+function HistoryCommand({ text }) {
+  const [expanded, setExpanded] = useState(false);
+  const long = text.length > 140;
+  return (
+    <>
+      <pre className="history-job-command"><code className={long && !expanded ? "line-clamp-2" : undefined}>{text}</code></pre>
+      {long && (
+        <button type="button" className="history-command-toggle" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+          {expanded ? "Show less" : "Show full command"}
+        </button>
+      )}
+    </>
   );
 }
 
 function HistoryJobRule({ job, rule }) {
   const details = rule ? [
     ["Scope", authorizationRuleScope(rule.mode)],
-    ["By", authorizationRuleBy(rule.mode)],
     ["Value", authorizationHistoryScopeValue(rule)],
-    ["User", rule.holder || "—"],
-    ["Window", `${compactDateTime(rule.created_at)} → ${rule.ended_at ? compactDateTime(rule.ended_at) : rule.expires_at ? compactDateTime(rule.expires_at) : "active"}`],
+    ["Window", historyScopeWindow(rule)],
     ["Status", rule.end_reason || (rule.ended_at ? "ended" : "active")],
   ] : [
     ["Scope", authorizationRuleScope(job.mode)],
@@ -2497,7 +2557,27 @@ function HistoryJobRule({ job, rule }) {
   );
 }
 
-function HistoryResultForm({ result, canEdit, onSave }) {
+function HistoryArtifacts({ artifacts }) {
+  if (!artifacts?.length) return null;
+  return (
+    <div className="history-artifacts">
+      {artifacts.map((artifact, index) => <a key={`${artifact.url}-${index}`} href={artifact.url} title={artifact.url} target="_blank" rel="noreferrer">{artifact.label || artifact.url}</a>)}
+    </div>
+  );
+}
+
+function HistoryResult({ result }) {
+  if (!result?.outcome && !result?.note && !result?.artifacts?.length) return null;
+  return (
+    <section className="history-result">
+      <h3>Result{result.outcome ? `: ${result.outcome}` : ""}</h3>
+      {result.note && <p className="history-result-note">{result.note}</p>}
+      <HistoryArtifacts artifacts={result.artifacts} />
+    </section>
+  );
+}
+
+function HistoryResultForm({ result, onSave }) {
   const [outcome, setOutcome] = useState(result.outcome || "");
   const [note, setNote] = useState(result.note || "");
   const [artifactText, setArtifactText] = useState((result.artifacts || []).map((item) => `${item.label} | ${item.url}`).join("\n"));
@@ -2505,7 +2585,7 @@ function HistoryResultForm({ result, canEdit, onSave }) {
   const [error, setError] = useState("");
   async function submit(event) {
     event.preventDefault();
-    if (!canEdit || pending) return;
+    if (pending) return;
     const artifacts = artifactText.split("\n").map((line) => line.trim()).filter(Boolean).map((line) => {
       const [label, ...url] = line.split("|");
       return { label: label.trim(), url: url.join("|").trim() };
@@ -2522,13 +2602,13 @@ function HistoryResultForm({ result, canEdit, onSave }) {
   }
   return (
     <form className="history-result" onSubmit={submit}>
-      <div><h3>Session result</h3><p className="muted">Visible to every signed-in user. Only the activity owner can edit it.</p></div>
+      <div><h3>Result</h3><p className="muted">Visible to all users.</p></div>
       {error && <div className="modal-error">{error}</div>}
-      <label>Outcome<select disabled={!canEdit} value={outcome} onChange={(event) => setOutcome(event.target.value)}><option value="">Not set</option><option value="success">Success</option><option value="partial">Partial</option><option value="failed">Failed</option><option value="aborted">Aborted</option></select></label>
-      <label>Note<textarea disabled={!canEdit} value={note} maxLength={16384} onChange={(event) => setNote(event.target.value)} placeholder="Summary, findings, or follow-up…" /></label>
-      <label>Artifacts<textarea disabled={!canEdit} value={artifactText} onChange={(event) => setArtifactText(event.target.value)} placeholder="Model checkpoint | https://…" /></label>
-      {(result.artifacts || []).length > 0 && <div className="history-artifacts">{result.artifacts.map((artifact, index) => <a key={`${artifact.url}-${index}`} href={artifact.url} target="_blank" rel="noreferrer">{artifact.label || artifact.url}</a>)}</div>}
-      {canEdit && <button className="primary-button" disabled={pending}>{pending ? "Saving…" : "Save result"}</button>}
+      <label>Outcome<select value={outcome} onChange={(event) => setOutcome(event.target.value)}><option value="">Not set</option><option value="success">Success</option><option value="partial">Partial</option><option value="failed">Failed</option><option value="aborted">Aborted</option></select></label>
+      <label>Note<textarea value={note} maxLength={16384} onChange={(event) => setNote(event.target.value)} placeholder="Summary, findings, or follow-up…" /></label>
+      <label>Artifacts<textarea value={artifactText} onChange={(event) => setArtifactText(event.target.value)} placeholder="Model checkpoint | https://…" /></label>
+      <HistoryArtifacts artifacts={result.artifacts} />
+      <button className="primary-button" disabled={pending}>{pending ? "Saving…" : "Save result"}</button>
     </form>
   );
 }
@@ -2704,10 +2784,11 @@ function durationLabel(milliseconds) {
 
 // Date.prototype.toLocale*String(locales, options) builds a new ICU formatter
 // on every call; these cached Intl.DateTimeFormat instances use the exact same
-// locales/options, so the output is identical at a fraction of the cost.
-const compactDateTimeFormat = new Intl.DateTimeFormat([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
-const timeLabelFormat = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
-const clockTimeFormat = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+// locales/options, so the output is identical at a fraction of the cost. Times
+// use the 24-hour clock, like the schedule's hour ruler.
+const compactDateTimeFormat = new Intl.DateTimeFormat([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+const timeLabelFormat = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+const clockTimeFormat = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
 const rangeDayFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
 const rangeDayYearFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" });
 const dateTimeLabelFormat = new Intl.DateTimeFormat(undefined, {
@@ -2716,6 +2797,7 @@ const dateTimeLabelFormat = new Intl.DateTimeFormat(undefined, {
   day: "numeric",
   hour: "2-digit",
   minute: "2-digit",
+  hourCycle: "h23",
 });
 
 // formatDate mirrors toLocale*String for invalid dates, where
@@ -2856,9 +2938,9 @@ function LoginScreen({ error, registrationEnabled, theme, onLogin, onRegister, o
 // amd-smi or nvidia-smi stops answering while the daemon keeps running.
 function gpuReadProblem(snapshot) {
   const gpus = snapshot?.gpus || [];
-  if (!gpus.length) return "This node answers but reports no GPUs. Check that its GPU driver is loaded and that amd-smi or nvidia-smi works.";
+  if (!gpus.length) return "No GPUs reported. Check this node's GPU driver and amd-smi or nvidia-smi.";
   if (!gpus.some((gpu) => numberOrNull(gpu.memory_used_bytes) !== null || numberOrNull(gpu.utilization_percent) !== null)) {
-    return "This node answers but none of its GPUs report live usage. amd-smi or nvidia-smi is not responding there, so the node cannot be used.";
+    return "No live GPU usage: amd-smi or nvidia-smi is not responding on this node.";
   }
   return "";
 }
@@ -2890,6 +2972,15 @@ const statusPillClasses = {
   neutral: "bg-status-neutral-bg text-status-neutral-fg",
 };
 
+function Banner({ text, muted = false, onDismiss }) {
+  return (
+    <div className={`banner ${muted ? "banner-muted" : ""}`.trim()} role={muted ? "status" : "alert"}>
+      <p className="line-clamp-2" title={text}>{text}</p>
+      {onDismiss && <button type="button" onClick={onDismiss} aria-label="Dismiss">×</button>}
+    </div>
+  );
+}
+
 function DryRunBadge() {
   return (
     <span className="shrink-0" title="Dry run: the daemon monitors GPU processes but does not kill them.">
@@ -2917,9 +3008,9 @@ const GPUCard = memo(function GPUCard({ gpu, selected, onToggle }) {
   const memory = memoryMetric(gpu);
   const utilization = utilizationMetric(gpu);
   const label = gpuLabel(gpu);
-  const subtitle = gpuSubtitle(gpu);
+  const holder = gpu.reservation?.holder || gpu.claim?.holder;
   return (
-    <button className={`gpu-card ${state} ${selected ? "selected" : ""}`} onClick={() => onToggle(gpu.id)}>
+    <button title={gpuSubtitle(gpu) || undefined} className={`gpu-card ${state} ${selected ? "selected" : ""}`} onClick={() => onToggle(gpu.id)}>
       <div className="gpu-title-row">
         <span className="checkbox">{selected ? "✓" : ""}</span>
         <h3>{label}</h3>
@@ -2929,19 +3020,18 @@ const GPUCard = memo(function GPUCard({ gpu, selected, onToggle }) {
         <MetricLine label="Memory" value={memory.label} percent={memory.percent} />
         <MetricLine label="Utilization" value={utilization.label} percent={utilization.percent} />
       </div>
-      {subtitle && <div className="gpu-subtitle">{subtitle}</div>}
+      {holder && <div className="gpu-subtitle" title={holder}>{holder}</div>}
     </button>
   );
 });
 
 // gpuLabel renders the card title as the integer GPU index ("GPU 0"). The
-// vendor/model (e.g. "amd MI350") is shown separately as a muted subtitle via
-// gpuSubtitle so the title stays short and stable.
+// vendor/model (e.g. "amd MI350") is shown once above the grid via gpuSubtitle.
 function gpuLabel(gpu) {
   return `GPU ${gpu.id}`;
 }
 
-// gpuSubtitle renders the model line shown muted beneath the title. Prefers
+// gpuSubtitle renders the model line shown above the GPU grid. Prefers
 // the daemon-supplied model (e.g. "AMD Instinct MI350X VF", "NVIDIA H100").
 // Only prepends the vendor (e.g. "amd") when the model does not already start
 // with it, to avoid "amd AMD ..." duplication. Falls back to vendor alone when
@@ -2969,16 +3059,6 @@ function MetricLine({ label, value, percent }) {
       <div className="metric-track">
         <span className={`metric-fill ${metricTone(percent)}`} style={{ width: `${percent}%` }} />
       </div>
-    </div>
-  );
-}
-
-function Legend() {
-  return (
-    <div className="legend">
-      <span><i className="dot available" />Available</span>
-      <span><i className="dot reserved" />Reserved</span>
-      <span><i className="dot claimed" />Claimed</span>
     </div>
   );
 }
@@ -3051,7 +3131,7 @@ const Schedule = memo(function Schedule({ gpu, allGPUs = emptyList, selected, re
     <section className="schedule-card">
       <div className="section-heading compact">
         <div>
-          <h2>GPU schedule</h2>
+          <h2>Timeline</h2>
         </div>
         <div className="schedule-controls">
           <input
@@ -3071,7 +3151,7 @@ const Schedule = memo(function Schedule({ gpu, allGPUs = emptyList, selected, re
           className="timeline-canvas"
           style={{
             minWidth: timelineWidth > 0
-              ? `${74 + timelineWidth}px`
+              ? `${82 + timelineWidth}px`
               : "100%",
           }}
         >
@@ -3105,10 +3185,11 @@ const Schedule = memo(function Schedule({ gpu, allGPUs = emptyList, selected, re
 function ScheduleBlockButton({ block, colors = reservationPalette[0], nowMS, onOpen }) {
   const gpuText = scheduleGPUText(block.gpus);
   const isActive = block.start.getTime() <= nowMS && block.end.getTime() > nowMS;
-  const duration = durationLabel(isActive ? block.end.getTime() - nowMS : block.durationMinutes * 60 * 1000);
+  const duration = isActive
+    ? `${durationLabel(block.end.getTime() - nowMS)} left`
+    : durationLabel(block.end.getTime() - block.start.getTime());
   const showSpan = block.density === "detailed" || block.density === "extended";
-  const timeRange = reservationTimeRangeLabel(block.start, block.end);
-  const description = `${block.holder ? `${block.holder} · ` : ""}${block.label} · ${timeRange} · ${duration} · ${gpuText}`;
+  const description = `${block.holder ? `${block.holder} · ` : ""}${block.label} · ${reservationTimeRangeLabel(block.start, block.end)} · ${duration} · ${gpuText}`;
   return (
     <button
       type="button"
@@ -3139,14 +3220,14 @@ function ScheduleBlockButton({ block, colors = reservationPalette[0], nowMS, onO
         </div>
       )}
       <div className="booking-footer">
-        <span className="booking-time">{timeRange}</span>
+        <span className="booking-time">{block.timeText}</span>
         {block.holder && <span className="booking-holder">{block.holder}</span>}
       </div>
     </button>
   );
 }
 
-function ReserveForm({ owner, selected, reservations, onMissingSelection, onMissingDetails, onConflict, onSubmit }) {
+function ReserveForm({ selected, reservations, onMissingSelection, onMissingDetails, onConflict, onSubmit }) {
   const defaults = defaultWindow();
   const [form, setForm] = useState({
     purpose: "",
@@ -3154,10 +3235,10 @@ function ReserveForm({ owner, selected, reservations, onMissingSelection, onMiss
     end: defaults.end,
   });
   const [pending, setPending] = useState(false);
-  const targetLabel = selected.length ? ` ${selected.join(", ")}` : "";
   const hasDetails = reservationDetailsComplete(form);
   const conflict = hasDetails ? reservationConflict(selected, reservations, form) : null;
-  const canSubmit = selected.length > 0 && hasDetails && !conflict;
+  const endsBeforeStart = hasDetails && new Date(form.end) <= new Date(form.start);
+  const canSubmit = selected.length > 0 && hasDetails && !endsBeforeStart && !conflict;
   function explainBlockedSubmit() {
     if (selected.length === 0) {
       onMissingSelection();
@@ -3191,19 +3272,16 @@ function ReserveForm({ owner, selected, reservations, onMissingSelection, onMiss
         }
       }}
     >
-      <h3>Reserve GPU{targetLabel}</h3>
-      <div className="owner-row">
-        <span>User</span>
-        <strong>{owner}</strong>
-      </div>
+      <h3 className="truncate">Reserve {selected.length ? scheduleGPUText(selected) : "GPUs"}</h3>
       <label>Purpose<input value={form.purpose} onChange={(event) => setForm({ ...form, purpose: event.target.value })} placeholder="Training" /></label>
       <label>Start<input type="datetime-local" value={form.start} onChange={(event) => setForm({ ...form, start: event.target.value })} /></label>
       <label>End<input type="datetime-local" value={form.end} onChange={(event) => setForm({ ...form, end: event.target.value })} /></label>
       {conflict && (
         <div className="form-warning">
-          GPU {conflict.gpus.join(", ")} already reserved for this window.
+          {scheduleGPUText(conflict.gpus)} already reserved in this window.
         </div>
       )}
+      {endsBeforeStart && <div className="form-warning">End must be after start.</div>}
       <div
         className={`submit-guard ${canSubmit && !pending ? "" : "disabled"}`}
         onClick={() => {
@@ -3212,7 +3290,7 @@ function ReserveForm({ owner, selected, reservations, onMissingSelection, onMiss
           }
         }}
       >
-        <button className="primary-button" disabled={!canSubmit || pending}>{pending ? "Submitting" : "Submit"}</button>
+        <button className="primary-button" disabled={!canSubmit || pending}>{pending ? "Reserving" : "Reserve"}</button>
       </div>
     </form>
   );
@@ -3226,69 +3304,63 @@ function KeysView({ keys, reservations, isAdmin, onAllow, onShow, onRegenerate, 
   }));
   return (
     <section className="keys-panel">
-      <div className="section-heading">
-        <div>
-            <h2>Key</h2>
-        </div>
-      </div>
-      <div className="key-list">
+      <div className="section-heading"><h2>Key</h2></div>
+      <div className="key-list fixed-key-list">
         {keys.map((key) => (
           <div className="key-row" key={key.id}>
             <div className="key-summary">
               <div className="key-title-row">
-                <strong>{key.owner}</strong>
-                <span className="key-id"> · {key.id}</span>
+                <strong title={key.owner}>{key.owner}</strong>
+                <span className="key-id">· {key.id}</span>
               </div>
               <span className="key-subtitle">Version {key.version} · created {new Date(key.created_at).toLocaleDateString()}</span>
             </div>
             <div className="key-actions">
-              <button className="key-button" onClick={() => onShow(key.owner)}>Show key</button>
-              <button className="primary-button" onClick={() => onAllow(key)}>Authorize</button>
+              <button type="button" className="small-button" onClick={() => onShow(key.owner)}>Show key</button>
+              <button type="button" className="primary-button" onClick={() => onAllow(key)}>Authorize</button>
               <button type="button" className="danger-button" onClick={() => onRegenerate(key.owner)}>Regenerate</button>
             </div>
           </div>
         ))}
-        {keys.length === 0 && <div className="empty">Your fixed key is being initialized.</div>}
+        {keys.length === 0 && <div className="empty">Your key is being initialized.</div>}
       </div>
       <div className="key-reservations">
-        <div className="section-heading">
-          <div>
-            <h2>Reservations</h2>
-          </div>
-        </div>
-        <div className="key-list">
-          {reservationList.map((reservation) => {
-            const status = reservationListStatus(reservation).toLowerCase();
-            return (
-              <div className="key-row" key={reservation.id}>
-                <div className="key-summary">
-                  <div className="reserved-key-details">
-                    <KeyDetail label="Purpose" value={reservation.purpose || "--"} />
-                    <KeyDetail label="Start" value={dateTimeLabel(reservation.starts_at)} />
-                    <KeyDetail label="End" value={dateTimeLabel(reservation.expires_at)} />
-                    <KeyDetail label="GPUs" value={reservation.gpus.length ? reservation.gpus.join(", ") : "--"} />
-                  </div>
-                  {isAdmin && <span className="reserved-key-user">{reservation.holder || "Unknown user"}</span>}
-                </div>
-                <div className="key-actions">
-                  <button type="button" className="small-button" onClick={() => onOpenReservation(reservation)}>Details</button>
-                  <span className={`reserved-key-status ${status}`}>{reservationListStatus(reservation)}</span>
-                </div>
+        <h2>Reservations</h2>
+        {reservationList.length === 0 ? <div className="empty">No reservations on this node.</div> : (
+          <div className="history-table-scroll">
+            <div className={`history-table key-reservation-table ${isAdmin ? "with-user" : ""}`}>
+              <div className="history-table-head">
+                <span>Purpose</span>
+                {isAdmin && <span>User</span>}
+                <span>Window</span>
+                <span>GPU</span>
+                <span>Status</span>
               </div>
-            );
-          })}
-          {reservationList.length === 0 && <div className="empty">No reservations on this node.</div>}
-        </div>
+              {reservationList.map((reservation) => {
+                const status = reservationListStatus(reservation);
+                return (
+                  <button type="button" className="history-table-row" key={reservation.id} onClick={() => onOpenReservation(reservation)}>
+                    <span><strong title={reservation.purpose}>{reservation.purpose || "—"}</strong></span>
+                    {isAdmin && <span className="history-owner" title={reservation.holder}>{reservation.holder || "Unknown user"}</span>}
+                    <span className="history-window">{reservationTimeRangeLabel(reservation.start, reservation.end)}</span>
+                    <span>{gpuRanges(reservation.gpus) || "—"}</span>
+                    <span><em className={`history-status ${status.toLowerCase()}`}>{status}</em></span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
     </section>
   );
 }
 
-function KeyDetail({ label, value }) {
+function KeyDetail({ label, value, hint }) {
   return (
     <div className="reserved-key-detail">
       <span>{label}</span>
-      <strong>{value}</strong>
+      <strong title={hint || value}>{value}</strong>
     </div>
   );
 }
@@ -3297,7 +3369,7 @@ function reservationListStatus(reservation) {
   const start = reservation.start.getTime();
   const end = reservation.end.getTime();
   if (!Number.isFinite(start) || !Number.isFinite(end)) {
-    return "Unknown window";
+    return "Unknown";
   }
   if (start > Date.now()) {
     return "Scheduled";
@@ -3306,12 +3378,12 @@ function reservationListStatus(reservation) {
 }
 
 function AllowKeyModal({ token, rules, onClose, onSubmit, onRemove }) {
-  const [error, setError] = useState("");
-  const [pending, setPending] = useState(false);
   const [visibleRules, setVisibleRules] = useState(rules);
   const [removedRuleIds, setRemovedRuleIds] = useState(new Set());
   const [selectedRuleId, setSelectedRuleId] = useState("");
   const [addOpen, setAddOpen] = useState(false);
+  const [removeOpen, setRemoveOpen] = useState(false);
+  const selectedRule = visibleRules.find((rule) => rule.id === selectedRuleId);
 
   useEffect(() => {
     setVisibleRules((current) => (
@@ -3326,22 +3398,10 @@ function AllowKeyModal({ token, rules, onClose, onSubmit, onRemove }) {
   }
 
   async function removeSelectedRule() {
-    if (!selectedRuleId) {
-      return;
-    }
-    const ruleId = selectedRuleId;
-    setPending(true);
-    setError("");
-    try {
-      await onRemove(ruleId);
-      setRemovedRuleIds((current) => new Set(current).add(ruleId));
-      setVisibleRules((current) => current.filter((rule) => rule.id !== ruleId));
-      setSelectedRuleId("");
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setPending(false);
-    }
+    await onRemove(selectedRuleId);
+    setRemovedRuleIds((current) => new Set(current).add(selectedRuleId));
+    setVisibleRules((current) => current.filter((rule) => rule.id !== selectedRuleId));
+    setSelectedRuleId("");
   }
 
   return (
@@ -3349,12 +3409,11 @@ function AllowKeyModal({ token, rules, onClose, onSubmit, onRemove }) {
       <div className="modal-form">
         <div className="owner-row modal-owner">
           <span>Key</span>
-          <strong>{token.name || token.id}</strong>
+          <strong title={token.id}>{token.owner || token.id}</strong>
         </div>
         <div className="rules-table">
           <div className="rules-table-header">
             <span>Scope</span>
-            <span>By</span>
             <span>Value</span>
           </div>
           <div className="rules-table-body" role="listbox" aria-label="Authorization rules">
@@ -3368,7 +3427,6 @@ function AllowKeyModal({ token, rules, onClose, onSubmit, onRemove }) {
                 onClick={() => setSelectedRuleId(rule.id)}
               >
                 <span>{authorizationRuleScope(rule.mode)}</span>
-                <span>{authorizationRuleBy(rule.mode)}</span>
                 <strong title={authorizationRuleValue(rule)}>{authorizationRuleValue(rule)}</strong>
               </button>
             ))}
@@ -3378,10 +3436,7 @@ function AllowKeyModal({ token, rules, onClose, onSubmit, onRemove }) {
             <button
               type="button"
               className="rules-tool-button"
-              onClick={() => {
-                setError("");
-                setAddOpen(true);
-              }}
+              onClick={() => setAddOpen(true)}
               aria-label="Add rule"
               title="Add rule"
             >
@@ -3391,34 +3446,44 @@ function AllowKeyModal({ token, rules, onClose, onSubmit, onRemove }) {
             <button
               type="button"
               className="rules-tool-button"
-              onClick={removeSelectedRule}
-              disabled={!selectedRuleId || pending}
+              onClick={() => setRemoveOpen(true)}
+              disabled={!selectedRule}
               aria-label="Remove selected rule"
               title="Remove selected rule"
             >
-              {pending ? "…" : "−"}
+              −
             </button>
           </div>
         </div>
-        {error && <div className="form-warning">{error}</div>}
         <div className="modal-actions">
-          <button type="button" className="small-button" onClick={onClose} disabled={pending}>Done</button>
+          <button type="button" className="small-button" onClick={onClose}>Done</button>
         </div>
         {addOpen && (
-          <AddRuleModal defaultOwner={token.name || ""} onClose={() => setAddOpen(false)} onSubmit={addRule} />
+          <AddRuleModal onClose={() => setAddOpen(false)} onSubmit={addRule} />
+        )}
+        {removeOpen && selectedRule && (
+          <ConfirmModal
+            title="Remove rule"
+            name={`${authorizationRuleScope(selectedRule.mode)}: ${authorizationRuleValue(selectedRule)}`}
+            message="GPU jobs running under this rule are stopped."
+            action="Remove"
+            pendingAction="Removing"
+            onClose={() => setRemoveOpen(false)}
+            onSubmit={removeSelectedRule}
+          />
         )}
       </div>
     </Modal>
   );
 }
 
-function AddRuleModal({ defaultOwner, onClose, onSubmit }) {
-  const [form, setForm] = useState({ mode: "docker", value: "", owner: defaultOwner });
+function AddRuleModal({ onClose, onSubmit }) {
+  const [form, setForm] = useState({ mode: "docker", value: "", owner: "" });
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
   const modeFields = {
     docker: { by: "Container name", placeholder: "trainer or trainer-*", key: "container" },
-    podman: { by: "Container name", placeholder: "existing container; trainer-* only for root", key: "container" },
+    podman: { by: "Container name", placeholder: "trainer (trainer-* only for root)", key: "container" },
     k8s: { by: "Namespace", placeholder: "training or training-*", key: "namespace" },
     user: { by: "User", placeholder: "alice or team-*", key: "user" },
   };
@@ -3431,7 +3496,7 @@ function AddRuleModal({ defaultOwner, onClose, onSubmit }) {
     }
     const value = form.value.trim();
     if (!value) {
-      setError("Value is required");
+      setError(`${field.by} is required`);
       return;
     }
     const owner = form.owner.trim();
@@ -3469,11 +3534,7 @@ function AddRuleModal({ defaultOwner, onClose, onSubmit }) {
             </select>
           </label>
           <label>
-            By
-            <input value={field.by} readOnly />
-          </label>
-          <label>
-            Value
+            {field.by}
             <input
               value={form.value}
               onChange={(event) => setForm({ ...form, value: event.target.value })}
@@ -3488,7 +3549,7 @@ function AddRuleModal({ defaultOwner, onClose, onSubmit }) {
             <input
               value={form.owner}
               onChange={(event) => setForm({ ...form, owner: event.target.value })}
-              placeholder="Linux user, or root for rootful Podman"
+              placeholder="Linux user or root"
             />
           </label>
         )}
@@ -3510,16 +3571,6 @@ function authorizationRuleScope(mode) {
     user: "Linux",
     bare: "Process",
   }[mode] || mode;
-}
-
-function authorizationRuleBy(mode) {
-  return {
-    docker: "Container name",
-    podman: "Container name",
-    k8s: "Namespace",
-    user: "User",
-    bare: "Command",
-  }[mode] || "";
 }
 
 function mergeRules(current, incoming) {
@@ -3558,22 +3609,21 @@ function UsersView({ users, currentUser, onCreate, onDelete, onEdit, onTokens })
   return (
     <section className="keys-panel users-panel">
       <div className="section-heading">
-        <div>
-          <h2>Users</h2>
-          <p className="muted">View, create, and remove gateway users.</p>
-        </div>
+        <span className="muted">{countLabel(users.length, "user")}</span>
         <button className="primary-button" onClick={onCreate}>Create user</button>
       </div>
       <div className="key-list">
         {users.map((user) => (
           <div className="key-row" key={user.username}>
             <div className="key-summary">
-              <strong>{user.username}</strong>
+              <strong title={user.username}>{user.username}</strong>
               <span className="key-subtitle">
-                {user.role} · {new Date(user.created_at).toLocaleDateString()}
-                {user.role === "service" && ` · ${user.gpu_quota} GPUs · ${(user.allowed_nodes || []).length} nodes${user.disabled ? " · disabled" : ""}`}
+                {titleCase(user.role)}
+                {user.role === "service" && ` · ${countLabel(user.gpu_quota, "GPU")} · ${countLabel((user.allowed_nodes || []).length, "node")}${user.disabled ? " · disabled" : ""}`}
+                {` · ${formatDate(rangeDayYearFormat, user.created_at)}`}
               </span>
             </div>
+            <div className="key-actions">
             {user.role === "service" && (
               <>
                 <button type="button" className="small-button" onClick={() => onTokens(user)}>Tokens</button>
@@ -3585,6 +3635,7 @@ function UsersView({ users, currentUser, onCreate, onDelete, onEdit, onTokens })
                 Delete
               </button>
             )}
+            </div>
           </div>
         ))}
         {users.length === 0 && <div className="empty">No users yet.</div>}
@@ -3599,7 +3650,7 @@ function AddServerModal({ onClose, onSubmit }) {
   const [pending, setPending] = useState(false);
   const plaintextHTTP = form.endpoint.trim().toLowerCase().startsWith("http://");
   return (
-    <Modal title="Add server" onClose={onClose} hideClose>
+    <Modal title="Add node" onClose={onClose} hideClose>
       <form
         className="modal-form"
         onSubmit={async (event) => {
@@ -3619,13 +3670,13 @@ function AddServerModal({ onClose, onSubmit }) {
         }}
       >
         <label>Name<input value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} placeholder="prod-cluster-01" /></label>
-        <label>Endpoint API<input value={form.endpoint} onChange={(event) => {
+        <label>Endpoint<input value={form.endpoint} onChange={(event) => {
           const endpoint = event.target.value;
           setForm({ ...form, endpoint, tls_skip_verify: endpoint.trim().toLowerCase().startsWith("http://") ? false : form.tls_skip_verify });
         }} placeholder="https://server:8192" required /></label>
         <label>Root key<input type="password" value={form.root_key} onChange={(event) => setForm({ ...form, root_key: event.target.value })} required /></label>
         <label className="checkbox-line"><input type="checkbox" checked={form.tls_skip_verify} disabled={plaintextHTTP} onChange={(event) => setForm({ ...form, tls_skip_verify: event.target.checked })} />Skip TLS verify</label>
-        {plaintextHTTP && <div className="form-warning">Plaintext HTTP sends the node root key and control traffic unencrypted. The gateway process must explicitly enable GPUARDIAN_WEB_ALLOW_INSECURE_NODES.</div>}
+        {plaintextHTTP && <div className="form-warning">HTTP sends the root key unencrypted. The gateway must allow it with GPUARDIAN_WEB_ALLOW_INSECURE_NODES.</div>}
         {error && <div className="modal-error">{error}</div>}
         <div className="modal-actions">
           <button type="button" className="small-button" onClick={onClose} disabled={pending}>Cancel</button>
@@ -3673,19 +3724,21 @@ function ChangePasswordModal({ onClose, onSubmit }) {
   );
 }
 
-function AccessTokenModal({ onClose }) {
+// AccessTokenModal manages the tokens served at path: the signed-in user's own,
+// or those of a service account. An expiry of 0 days means the token never
+// expires.
+function AccessTokenModal({ title, path, defaultName = "", expiryOptions, onClose }) {
   const [tokens, setTokens] = useState([]);
   const [supportedScopes, setSupportedScopes] = useState([]);
   const [selectedScopes, setSelectedScopes] = useState(new Set());
-  const [name, setName] = useState("My SDK client");
-  const [expiryDays, setExpiryDays] = useState(30);
+  const [name, setName] = useState(defaultName);
+  const [expiryDays, setExpiryDays] = useState(expiryOptions[0][0]);
   const [createdSecret, setCreatedSecret] = useState("");
-  const [copied, setCopied] = useState(false);
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
 
   async function loadTokens() {
-    const response = await api("/api/access-tokens");
+    const response = await api(path);
     setTokens(response.tokens || []);
     setSupportedScopes(response.supported_scopes || []);
     setSelectedScopes((current) => current.size > 0 ? current : new Set(response.default_scopes || []));
@@ -3701,11 +3754,12 @@ function AccessTokenModal({ onClose }) {
     setPending(true);
     setError("");
     try {
-      const token = await api("/api/access-tokens", {
+      const token = await api(path, {
         method: "POST",
-        body: JSON.stringify({ name, expiry_days: Number(expiryDays), scopes: Array.from(selectedScopes) }),
+        body: JSON.stringify({ name, scopes: Array.from(selectedScopes), ...(expiryDays > 0 && { expiry_days: expiryDays }) }),
       });
       setCreatedSecret(token.secret || "");
+      setName(defaultName);
       await loadTokens();
     } catch (err) {
       setError(err.message);
@@ -3718,7 +3772,7 @@ function AccessTokenModal({ onClose }) {
     setPending(true);
     setError("");
     try {
-      await api(`/api/access-tokens/${encodeURIComponent(id)}`, { method: "DELETE" });
+      await api(`${path}/${encodeURIComponent(id)}`, { method: "DELETE" });
       await loadTokens();
     } catch (err) {
       setError(err.message);
@@ -3727,38 +3781,29 @@ function AccessTokenModal({ onClose }) {
     }
   }
 
-  async function copySecret() {
-    await navigator.clipboard?.writeText(createdSecret);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1200);
-  }
-
   return (
-    <Modal title="Access tokens" onClose={onClose} className="max-w-3xl">
+    <Modal title={title} onClose={onClose} className="wide-modal">
       <div className="space-y-5 px-5 pt-4 pb-5">
         <p className="text-sm text-muted-foreground">
-          Use a scoped token to authenticate SDK clients without storing your GPUardian password. The secret is shown only once.
+          For SDK clients, in place of a password. A token is shown only once.
         </p>
 
         {createdSecret && (
           <div className="rounded-lg border border-status-warning-fg/40 bg-status-warning-bg p-3">
-            <p className="mb-2 text-xs font-medium text-status-warning-fg">Copy this token now. It cannot be revealed again.</p>
+            <p className="mb-2 text-xs font-medium text-status-warning-fg">Copy this token now. It is not shown again.</p>
             <div className="flex min-w-0 gap-2">
               <code className="min-w-0 flex-1 break-all rounded-md bg-slate-950 px-3 py-2 text-xs text-slate-100">{createdSecret}</code>
-              <button type="button" className="small-button shrink-0" onClick={copySecret}>{copied ? "Copied" : "Copy"}</button>
+              <CopyButton text={createdSecret} />
             </div>
           </div>
         )}
 
         <form className="space-y-3 rounded-lg border p-4" onSubmit={createToken}>
           <div className="grid gap-3 sm:grid-cols-[1fr_9rem]">
-            <label>Name<input value={name} maxLength={80} onChange={(event) => setName(event.target.value)} required /></label>
+            <label>Name<input value={name} maxLength={80} onChange={(event) => setName(event.target.value)} placeholder="Client name" required /></label>
             <label>Expires in
               <select value={expiryDays} onChange={(event) => setExpiryDays(Number(event.target.value))}>
-                <option value={7}>7 days</option>
-                <option value={30}>30 days</option>
-                <option value={90}>90 days</option>
-                <option value={365}>1 year</option>
+                {expiryOptions.map(([days, label]) => <option key={days} value={days}>{label}</option>)}
               </select>
             </label>
           </div>
@@ -3791,20 +3836,16 @@ function AccessTokenModal({ onClose }) {
             {tokens.map((token) => {
               const inactive = Boolean(token.revoked_at) || (Boolean(token.expires_at) && new Date(token.expires_at).getTime() <= Date.now());
               return (
-                <div key={token.id} className="flex items-start gap-3 rounded-md border p-3">
+                <div key={token.id} className="flex items-center gap-3 rounded-md border px-3 py-2">
                   <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <strong className="text-sm">{token.name}</strong>
-                      <code className="text-xs text-muted-foreground">{token.id}</code>
-                      {inactive && <span className="text-xs text-destructive">Inactive</span>}
-                    </div>
-                    <p className="mt-1 break-words text-xs text-muted-foreground">{(token.scopes || []).join(" · ")}</p>
-                    <p className="mt-1 text-xs text-muted-foreground">
-                      {token.expires_at ? `Expires ${new Date(token.expires_at).toLocaleString()}` : "No expiry"}
-                      {token.last_used_at ? ` · Last used ${new Date(token.last_used_at).toLocaleString()}` : " · Never used"}
+                    <strong className="block truncate text-sm" title={`${token.name} · ${token.id}`}>{token.name}</strong>
+                    <p className="mb-0 truncate text-xs text-muted-foreground" title={(token.scopes || []).join(", ")}>
+                      {countLabel((token.scopes || []).length, "scope")}
+                      {token.revoked_at ? " · revoked" : token.expires_at ? ` · ${inactive ? "expired" : "expires"} ${formatDate(rangeDayYearFormat, token.expires_at)}` : " · no expiry"}
+                      {token.last_used_at ? ` · used ${compactDateTime(token.last_used_at)}` : " · never used"}
                     </p>
                   </div>
-                  {!inactive && <button type="button" className="danger-button shrink-0" disabled={pending} onClick={() => revokeToken(token.id)}>Revoke</button>}
+                  {!inactive && <button type="button" className="small-danger-button shrink-0" disabled={pending} onClick={() => revokeToken(token.id)}>Revoke</button>}
                 </div>
               );
             })}
@@ -3833,7 +3874,7 @@ function ServiceAccountFields({ servers, nodes, quota, onNodes, onQuota }) {
                   onNodes(next);
                 }}
               />
-              {server.name || server.id}
+              <span className="truncate" title={server.name}>{server.name || server.id}</span>
             </label>
           ))}
         </div>
@@ -3889,139 +3930,6 @@ function EditServiceAccountModal({ user, servers, onClose, onSubmit }) {
   );
 }
 
-function ServiceTokenModal({ user, onClose }) {
-  const base = `/api/users/${encodeURIComponent(user.username)}/access-tokens`;
-  const [tokens, setTokens] = useState([]);
-  const [supportedScopes, setSupportedScopes] = useState([]);
-  const [selectedScopes, setSelectedScopes] = useState(new Set());
-  const [name, setName] = useState("");
-  const [expiryDays, setExpiryDays] = useState(0);
-  const [createdSecret, setCreatedSecret] = useState("");
-  const [copied, setCopied] = useState(false);
-  const [error, setError] = useState("");
-  const [pending, setPending] = useState(false);
-
-  async function loadTokens() {
-    const response = await api(base);
-    setTokens(response.tokens || []);
-    setSupportedScopes(response.supported_scopes || []);
-  }
-
-  useEffect(() => {
-    loadTokens().catch((err) => setError(err.message));
-  }, []);
-
-  async function createToken(event) {
-    event.preventDefault();
-    if (pending) return;
-    setPending(true);
-    setError("");
-    try {
-      const body = { name, scopes: Array.from(selectedScopes) };
-      if (Number(expiryDays) > 0) body.expiry_days = Number(expiryDays);
-      const token = await api(base, { method: "POST", body: JSON.stringify(body) });
-      setCreatedSecret(token.secret || "");
-      setName("");
-      await loadTokens();
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setPending(false);
-    }
-  }
-
-  async function revokeToken(id) {
-    setPending(true);
-    setError("");
-    try {
-      await api(`${base}/${encodeURIComponent(id)}`, { method: "DELETE" });
-      await loadTokens();
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setPending(false);
-    }
-  }
-
-  async function copySecret() {
-    await navigator.clipboard?.writeText(createdSecret);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1200);
-  }
-
-  return (
-    <Modal title={`Tokens for ${user.username}`} onClose={onClose} className="max-w-3xl">
-      <div className="space-y-5 px-5 pt-4 pb-5">
-        {createdSecret && (
-          <div className="rounded-lg border border-status-warning-fg/40 bg-status-warning-bg p-3">
-            <p className="mb-2 text-xs font-medium text-status-warning-fg">Copy this token now. It cannot be revealed again.</p>
-            <div className="flex min-w-0 gap-2">
-              <code className="min-w-0 flex-1 break-all rounded-md bg-slate-950 px-3 py-2 text-xs text-slate-100">{createdSecret}</code>
-              <button type="button" className="small-button shrink-0" onClick={copySecret}>{copied ? "Copied" : "Copy"}</button>
-            </div>
-          </div>
-        )}
-        <form className="space-y-3 rounded-lg border p-4" onSubmit={createToken}>
-          <div className="grid gap-3 sm:grid-cols-[1fr_9rem]">
-            <label>Name<input value={name} maxLength={80} onChange={(event) => setName(event.target.value)} placeholder="InferenceNX control plane" required /></label>
-            <label>Expires in
-              <select value={expiryDays} onChange={(event) => setExpiryDays(Number(event.target.value))}>
-                <option value={0}>Never</option>
-                <option value={90}>90 days</option>
-                <option value={365}>1 year</option>
-              </select>
-            </label>
-          </div>
-          <fieldset>
-            <legend className="mb-2 text-sm font-medium">Scopes</legend>
-            <div className="grid gap-2 sm:grid-cols-3">
-              {supportedScopes.map((scope) => (
-                <label key={scope} className="checkbox-line rounded-md border px-2.5 py-2 font-mono text-xs">
-                  <input
-                    type="checkbox"
-                    checked={selectedScopes.has(scope)}
-                    onChange={(event) => setSelectedScopes((current) => {
-                      const next = new Set(current);
-                      if (event.target.checked) next.add(scope); else next.delete(scope);
-                      return next;
-                    })}
-                  />
-                  {scope}
-                </label>
-              ))}
-            </div>
-          </fieldset>
-          <button className="primary-button" disabled={pending || selectedScopes.size === 0}>{pending ? "Creating" : "Create token"}</button>
-        </form>
-        <div className="space-y-2">
-          {tokens.length === 0 && <p className="rounded-md border border-dashed p-3 text-sm text-muted-foreground">No tokens yet.</p>}
-          {tokens.map((token) => {
-            const inactive = Boolean(token.revoked_at) || (Boolean(token.expires_at) && new Date(token.expires_at).getTime() <= Date.now());
-            return (
-              <div key={token.id} className="flex items-start gap-3 rounded-md border p-3">
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <strong className="text-sm">{token.name}</strong>
-                    <code className="text-xs text-muted-foreground">{token.id}</code>
-                    {inactive && <span className="text-xs text-destructive">Inactive</span>}
-                  </div>
-                  <p className="mt-1 break-words text-xs text-muted-foreground">{(token.scopes || []).join(" · ")}</p>
-                  <p className="mt-1 text-xs text-muted-foreground">
-                    {token.expires_at ? `Expires ${new Date(token.expires_at).toLocaleString()}` : "No expiry"}
-                    {token.last_used_at ? ` · Last used ${new Date(token.last_used_at).toLocaleString()}` : " · Never used"}
-                  </p>
-                </div>
-                {!inactive && <button type="button" className="danger-button shrink-0" disabled={pending} onClick={() => revokeToken(token.id)}>Revoke</button>}
-              </div>
-            );
-          })}
-        </div>
-        {error && <div className="modal-error">{error}</div>}
-      </div>
-    </Modal>
-  );
-}
-
 function CreateUserModal({ servers = [], onClose, onSubmit }) {
   const [form, setForm] = useState({ username: "", password: "", role: "user" });
   const [nodes, setNodes] = useState(() => new Set());
@@ -4071,18 +3979,18 @@ function CreateUserModal({ servers = [], onClose, onSubmit }) {
   );
 }
 
-function DeleteUserModal({ user, onClose, onSubmit }) {
+// ConfirmModal asks before an action that ends access or stops jobs. onSubmit
+// may throw; its message is then shown and the dialog stays open.
+function ConfirmModal({ title, name, detail, message, action, pendingAction, onClose, onSubmit }) {
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
   return (
-    <Modal title="Delete user" onClose={onClose} hideClose>
+    <Modal title={title} onClose={onClose} hideClose>
       <form
         className="modal-form"
         onSubmit={async (event) => {
           event.preventDefault();
-          if (pending) {
-            return;
-          }
+          if (pending) return;
           setPending(true);
           setError("");
           try {
@@ -4090,20 +3998,19 @@ function DeleteUserModal({ user, onClose, onSubmit }) {
             onClose();
           } catch (err) {
             setError(err.message);
-          } finally {
             setPending(false);
           }
         }}
       >
         <div className="revoke-summary">
-          <strong>{user.username}</strong>
-          <span>{user.role}</span>
+          <strong className="truncate" title={name}>{name}</strong>
+          {detail && <span>{detail}</span>}
         </div>
-        <p className="muted">This removes web access for this user. Existing keys and reservations remain.</p>
+        <p className="muted">{message}</p>
         {error && <div className="modal-error">{error}</div>}
         <div className="modal-actions">
           <button type="button" className="small-button" onClick={onClose} disabled={pending}>Cancel</button>
-          <button className="danger-button" disabled={pending}>{pending ? "Deleting" : "Delete"}</button>
+          <button className="danger-button" disabled={pending}>{pending ? pendingAction : action}</button>
         </div>
       </form>
     </Modal>
@@ -4146,76 +4053,12 @@ function ContextMenu({ menu, items, onClose }) {
   );
 }
 
-function DeleteNodeGroupModal({ group, onClose, onSubmit }) {
-  const [error, setError] = useState("");
-  const [pending, setPending] = useState(false);
+function DetailRow({ label, children }) {
   return (
-    <Modal title="Delete group" onClose={onClose} hideClose>
-      <form
-        className="modal-form"
-        onSubmit={async (event) => {
-          event.preventDefault();
-          if (pending) return;
-          setPending(true);
-          setError("");
-          try {
-            await onSubmit();
-            onClose();
-          } catch (err) {
-            setError(err.message);
-          } finally {
-            setPending(false);
-          }
-        }}
-      >
-        <div className="revoke-summary">
-          <strong>{group.name}</strong>
-          <span>{group.node_ids.length} node{group.node_ids.length === 1 ? "" : "s"}</span>
-        </div>
-        <p className="muted">This removes only the group. Its nodes will remain available and move back to the main node list.</p>
-        {error && <div className="modal-error">{error}</div>}
-        <div className="modal-actions">
-          <button type="button" className="small-button" onClick={onClose} disabled={pending}>Cancel</button>
-          <button type="submit" className="danger-button" disabled={pending}>{pending ? "Deleting" : "Delete"}</button>
-        </div>
-      </form>
-    </Modal>
-  );
-}
-
-function DeleteServerModal({ server, onClose, onSubmit }) {
-  const [error, setError] = useState("");
-  const [pending, setPending] = useState(false);
-  return (
-    <Modal title="Delete node" onClose={onClose} hideClose>
-      <form
-        className="modal-form"
-        onSubmit={async (event) => {
-          event.preventDefault();
-          if (pending) return;
-          setPending(true);
-          setError("");
-          try {
-            await onSubmit();
-            onClose();
-          } catch (err) {
-            setError(err.message);
-          } finally {
-            setPending(false);
-          }
-        }}
-      >
-        <div className="revoke-summary">
-          <strong>{server.name}</strong>
-        </div>
-        <p className="muted">This removes the node from the gateway. The daemon on the node is unaffected and can be re-registered later.</p>
-        {error && <div className="modal-error">{error}</div>}
-        <div className="modal-actions">
-          <button type="button" className="small-button" onClick={onClose}>Cancel</button>
-          <button type="submit" className="danger-button" disabled={pending}>{pending ? "Deleting" : "Delete"}</button>
-        </div>
-      </form>
-    </Modal>
+    <div className="detail-row">
+      <span>{label}</span>
+      <strong>{children}</strong>
+    </div>
   );
 }
 
@@ -4223,95 +4066,31 @@ function ScheduleDetailModal({
   title = "Reservation details",
   target,
   canAuthorize,
-  canShowKey,
   canRevoke,
   onClose,
   onAuthorize,
-  onShowKey,
   onRevoke,
 }) {
   return (
     <Modal title={title} onClose={onClose} hideClose>
       <div className="schedule-detail">
-        <div className="revoke-summary">
-          <strong>{target.label}</strong>
-          <span>{reservationTimeRangeLabel(target.start, target.end, { includeYear: true })}</span>
-        </div>
-        <div className="detail-row">
-          <span>GPUs</span>
-          <strong>{target.gpus?.length ? target.gpus.join(", ") : "Unknown"}</strong>
-        </div>
-        {target.holder && (
-          <div className="detail-row">
-            <span>User</span>
-            <strong>{target.holder}</strong>
-          </div>
-        )}
-        {target.purpose && (
-          <div className="detail-row">
-            <span>Purpose</span>
-            <strong>{target.purpose}</strong>
-          </div>
-        )}
+        {target.purpose && <DetailRow label="Purpose">{target.purpose}</DetailRow>}
+        <DetailRow label="GPUs">{gpuRanges(target.gpus) || "Unknown"}</DetailRow>
+        {target.holder && <DetailRow label="User">{target.holder}</DetailRow>}
+        <DetailRow label="Window">{reservationTimeRangeLabel(target.start, target.end)}</DetailRow>
         {target.lease_id && (
-          <div className="detail-row">
-            <span>Lease</span>
-            <strong>
-              <span className="lease-tag">lease</span>{" "}
-              {target.ref_url && target.ref_url.startsWith("https://")
-                ? <a href={target.ref_url} target="_blank" rel="noopener noreferrer">{target.ref_url}</a>
-                : target.lease_id}
-            </strong>
-          </div>
+          <DetailRow label="Lease">
+            {target.ref_url
+              ? <a href={target.ref_url} title={target.ref_url} target="_blank" rel="noopener noreferrer">Open run</a>
+              : target.lease_id}
+          </DetailRow>
         )}
         <div className="modal-actions">
           <button type="button" className="small-button" onClick={onClose}>Close</button>
           {canAuthorize && <button type="button" className="primary-button" onClick={onAuthorize}>Authorize</button>}
-          {canShowKey && <button type="button" className="key-button" onClick={onShowKey}>Show key</button>}
           {canRevoke && <button type="button" className="danger-button" onClick={onRevoke}>Revoke</button>}
         </div>
       </div>
-    </Modal>
-  );
-}
-
-function RevokeModal({ target, onClose, onSubmit }) {
-  const [error, setError] = useState("");
-  const [pending, setPending] = useState(false);
-  const targetLabel = target.gpus?.length
-    ? `${target.label} · GPU ${target.gpus.join(", ")}`
-    : target.label;
-  return (
-    <Modal title="Revoke reservation" onClose={onClose} hideClose>
-      <form
-        className="modal-form"
-        onSubmit={async (event) => {
-          event.preventDefault();
-          if (pending) {
-            return;
-          }
-          setPending(true);
-          setError("");
-          try {
-            await onSubmit();
-          } catch (err) {
-            setError(err.message);
-          } finally {
-            setPending(false);
-          }
-        }}
-        >
-        <div className="revoke-summary">
-          <strong>{targetLabel}</strong>
-          <span>{reservationTimeRangeLabel(target.start, target.end, { includeYear: true })}</span>
-        </div>
-        <p className="muted">This ends the reservation on every selected GPU. Your fixed key remains active.</p>
-        {error && <div className="modal-error">{error}</div>}
-        <div className="modal-actions">
-          <button type="button" className="small-button" onClick={onClose} disabled={pending}>Cancel</button>
-          <button className="danger-button" disabled={pending}>{pending ? "Revoking" : "Revoke"}</button>
-        </div>
-      </form>
     </Modal>
   );
 }
@@ -4323,7 +4102,7 @@ function EvictClaimsModal({ claims, onClose, onConfirm }) {
       <div className="modal-note">
         {claims.map((claim) => (
           <p className="modal-message" key={claim.holder}>
-            <strong>{claim.holder}</strong> is running a job on GPU {claim.gpus.join(", ")}.
+            <strong>{claim.holder}</strong> is running a job on {scheduleGPUText(claim.gpus)}.
           </p>
         ))}
         <p className="modal-message">Reserving now stops {claims.length > 1 ? "these jobs" : "this job"}. Unsaved work is lost.</p>
@@ -4363,39 +4142,52 @@ function ReserveHintModal({ title, message, onClose }) {
   );
 }
 
-function SuccessKey({ token, onClose }) {
-  const [copied, setCopied] = useState(false);
+// copyText reports whether the text reached the clipboard. Browsers offer
+// navigator.clipboard only on HTTPS and localhost, so a gateway served over
+// plain HTTP copies through a selected field instead.
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const field = document.createElement("textarea");
+    field.value = text;
+    document.body.append(field);
+    field.select();
+    const copied = document.execCommand("copy");
+    field.remove();
+    return copied;
+  }
+}
+
+function CopyButton({ text }) {
+  const [state, setState] = useState("");
 
   useEffect(() => {
-    if (!copied) {
-      return undefined;
-    }
-    const timer = window.setTimeout(() => setCopied(false), 1200);
+    if (!state) return undefined;
+    const timer = window.setTimeout(() => setState(""), 1200);
     return () => window.clearTimeout(timer);
-  }, [copied]);
+  }, [state]);
 
-  async function copyToken() {
-    if (!token) {
-      return;
-    }
-    await navigator.clipboard?.writeText(token);
-    setCopied(true);
-  }
+  return (
+    <button
+      type="button"
+      className={`small-button copy-button ${state === "Copied" ? "copied" : ""}`}
+      onClick={async () => setState(await copyText(text) ? "Copied" : "Failed")}
+    >
+      {state || "Copy"}
+    </button>
+  );
+}
 
+function SuccessKey({ token, onClose }) {
   return (
     <div className="modal-backdrop">
       <section className="success-panel">
         <h2>Key</h2>
         <div className="copy-row">
-          <input className="key-output" readOnly spellCheck="false" value={token || "rg ..."} aria-label="Fixed API key" />
-          <button
-            type="button"
-            className={`small-button copy-button ${copied ? "copied" : ""}`}
-            onClick={copyToken}
-            aria-label={copied ? "Copied" : "Copy key"}
-          >
-            {copied ? "✓" : "Copy"}
-          </button>
+          <input className="key-output" readOnly spellCheck="false" value={token} aria-label="API key" />
+          <CopyButton text={token} />
         </div>
         <button className="primary-button" onClick={onClose}>Done</button>
       </section>
@@ -4500,17 +4292,19 @@ function claimConflicts(message) {
   return [...gpusByHolder].map(([holder, gpus]) => ({ holder, gpus }));
 }
 
+// formatReservationError turns the node's refusal, such as "node node-1: gpu 0
+// already reserved by res_1; gpu 2 is busy", into one short sentence per cause.
 function formatReservationError(message) {
-  const text = message || "Reservation could not be created.";
-  const busyMatch = text.match(/gpu\s+(\d+)\s+is busy:\s+pid=(\d+)/i);
-  if (busyMatch) {
-    return `GPU ${busyMatch[1]} is busy. A process is already running on this GPU (PID ${busyMatch[2]}). Stop it or choose another GPU/time window.`;
-  }
-  const overlapMatch = text.match(/gpu\s+(\d+)\s+.*overlaps/i);
-  if (overlapMatch) {
-    return `GPU ${overlapMatch[1]} already has a reservation in this time window. Choose another GPU or time.`;
-  }
-  return text;
+  const text = (message || "Reservation could not be created.").replace(/^node [^:]+: /, "");
+  const gpusMatching = (pattern) => Array.from(text.matchAll(pattern), (match) => Number(match[1]));
+  const reserved = gpusMatching(/gpu (\d+) (?:already reserved|reservation overlaps)/g);
+  const busy = gpusMatching(/gpu (\d+) is busy/g);
+  if (reserved.length === 0 && busy.length === 0) return text;
+  return [
+    reserved.length > 0 && `${scheduleGPUText(reserved)} already reserved in this window.`,
+    busy.length > 0 && `${scheduleGPUText(busy)} in use by a running process.`,
+    "Choose another GPU or time.",
+  ].filter(Boolean).join(" ");
 }
 
 function datetimeLocal(date) {
@@ -4642,6 +4436,8 @@ function hashString(value) {
   return hash;
 }
 
+// scheduleBlock places a job on the visible part of the timeline. Only the
+// layout is clipped to it; start and end stay the real window.
 function scheduleBlock(job, dayStart, dayEnd) {
   const start = new Date(job.starts_at || job.created_at);
   const end = new Date(job.expires_at);
@@ -4669,14 +4465,15 @@ function scheduleBlock(job, dayStart, dayEnd) {
     lease_id: job.lease_id,
     ref_url: job.ref_url,
     reservations: job.reservations,
-    start: visibleStart,
-    end: visibleEnd,
+    start,
+    end,
+    timeText: [start, end].every((time) => dateInputValue(time) === dateInputValue(dayStart))
+      ? `${timeLabel(start)} – ${timeLabel(end)}`
+      : reservationTimeRangeLabel(start, end),
     startMinutes,
     endMinutes,
-    durationMinutes,
     top: `${(startMinutes / 60) * calendarHourHeight}px`,
     height: `${heightPx}px`,
-    compact: density === "compact",
     density,
     label: job.label,
   };
@@ -4714,52 +4511,21 @@ function layoutScheduleGroup(group) {
     laneEnds[lane] = block.endMinutes;
     return { ...block, lane };
   });
-  const lanes = Math.max(laneEnds.length, 1);
-  if (lanes === 1) {
-    return assigned.map((block) => ({
-      ...block,
-      laneCount: 1,
-      left: "0",
-      width: "calc(100% - 2px)",
-      timelineWidth: 0,
-    }));
-  }
-  const laneWidths = Array.from({ length: lanes }, () => 0);
-  for (const block of assigned) {
-    laneWidths[block.lane] = Math.max(laneWidths[block.lane], estimateScheduleBlockWidth(block));
-  }
-  const laneOffsets = laneWidths.map((_, index) => (
-    laneWidths.slice(0, index).reduce((sum, width) => sum + width, 0) + index * scheduleLaneGap
-  ));
-  const timelineWidth = laneWidths.reduce((sum, width) => sum + width, 0) + (lanes - 1) * scheduleLaneGap;
-
+  const lanes = laneEnds.length;
+  // Lanes share the width; the timeline scrolls sideways only once they would
+  // get narrower than scheduleLaneMinWidth.
   return assigned.map((block) => ({
     ...block,
-    laneCount: lanes,
-    left: `${laneOffsets[block.lane]}px`,
-    width: `${laneWidths[block.lane]}px`,
-    timelineWidth,
+    left: `${(block.lane * 100) / lanes}%`,
+    width: `calc(${100 / lanes}% - ${scheduleLaneGap}px)`,
+    timelineWidth: lanes > 1 ? lanes * scheduleLaneMinWidth : 0,
   }));
 }
 
-function estimateScheduleBlockWidth(block) {
-  const label = block.label || "";
-  const holder = block.holder || "";
-  const time = reservationTimeRangeLabel(block.start, block.end);
-  const labelWidth = estimateTextWidth(label, block.compact ? 11 : 12);
-  const holderWidth = holder ? estimateTextWidth(holder, 9) : 0;
-  const timeWidth = estimateTextWidth(time, 11);
-  const gpuWidth = estimateTextWidth(scheduleGPUText(block.gpus), 10);
-  if (block.compact) {
-    return clamp(Math.ceil(Math.min(labelWidth, 110) + timeWidth + 24), 110, 190);
-  }
-  const footerWidth = timeWidth + (holder ? Math.min(holderWidth, 90) + 10 : 0);
-  return clamp(Math.ceil(Math.max(Math.min(labelWidth, 220), footerWidth, gpuWidth) + 18), 136, 240);
-}
-
-function scheduleGPUText(gpus = []) {
-  const values = Array.from(new Set(gpus)).sort((left, right) => left - right);
-  if (values.length === 0) return "No GPU";
+// gpuRanges shortens a GPU list: [0, 1, 2, 5] becomes "0–2, 5".
+function gpuRanges(gpus) {
+  const values = Array.from(new Set(gpus || [])).sort((left, right) => left - right);
+  if (values.length === 0) return "";
   const ranges = [];
   let start = values[0];
   let end = values[0];
@@ -4773,11 +4539,13 @@ function scheduleGPUText(gpus = []) {
     end = value;
   }
   ranges.push(start === end ? `${start}` : `${start}–${end}`);
-  return `${values.length === 1 ? "GPU" : "GPUs"} ${ranges.join(", ")}`;
+  return ranges.join(", ");
 }
 
-function estimateTextWidth(text, fontSize) {
-  return text.length * fontSize * 0.56;
+function scheduleGPUText(gpus) {
+  const ranges = gpuRanges(gpus);
+  if (!ranges) return "No GPU";
+  return `${/\D/.test(ranges) ? "GPUs" : "GPU"} ${ranges}`;
 }
 
 function memoryMetric(gpu) {
@@ -4845,6 +4613,14 @@ function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value));
 }
 
+function titleCase(value) {
+  return value ? value[0].toUpperCase() + value.slice(1) : "—";
+}
+
+function countLabel(count, noun) {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
 function sameText(left, right) {
   return String(left || "").trim().toLowerCase() === String(right || "").trim().toLowerCase();
 }
@@ -4853,12 +4629,11 @@ function timeLabel(value) {
   return formatDate(timeLabelFormat, value);
 }
 
-function reservationTimeRangeLabel(start, end, { includeYear = false } = {}) {
+function reservationTimeRangeLabel(start, end) {
   const startDate = new Date(start);
   const endDate = new Date(end);
-  const dayFormat = includeYear ? rangeDayYearFormat : rangeDayFormat;
-  const startDay = formatDate(dayFormat, startDate);
-  const endDay = formatDate(dayFormat, endDate);
+  const startDay = formatDate(rangeDayFormat, startDate);
+  const endDay = formatDate(rangeDayFormat, endDate);
   const sameDay = startDate.getFullYear() === endDate.getFullYear()
     && startDate.getMonth() === endDate.getMonth()
     && startDate.getDate() === endDate.getDate();

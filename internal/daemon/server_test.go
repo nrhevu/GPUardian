@@ -20,6 +20,7 @@ import (
 
 	"gpuardian/internal/config"
 	"gpuardian/internal/enforce"
+	"gpuardian/internal/gpusmi"
 	"gpuardian/internal/model"
 	"gpuardian/internal/protocol"
 	runtimepkg "gpuardian/internal/runtime"
@@ -268,6 +269,49 @@ func TestHardRegisterCreatesMultipleReservations(t *testing.T) {
 	}
 	if len(status.Reservations) != 2 || status.Reservations[0].GPU != 0 || status.Reservations[1].GPU != 1 {
 		t.Fatalf("expected reserved reservations, got %+v", status.Reservations)
+	}
+}
+
+func TestHardRegisterChecksGPUsAgainstListedDevices(t *testing.T) {
+	listed := map[int]gpusmi.DeviceInfo{0: {}, 1: {}}
+	for _, test := range []struct {
+		name    string
+		devices map[int]gpusmi.DeviceInfo
+		gpus    []int
+		wantErr string
+	}{
+		{name: "listed", devices: listed, gpus: []int{0, 1}},
+		{name: "not listed", devices: listed, gpus: []int{1, 9}, wantErr: "gpu 9 does not exist on this node"},
+		{name: "no device list", gpus: []int{9}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := testServer(t)
+			server.GPU = &leaseFakeGPU{devices: test.devices}
+			key, err := server.Store.ReadOrCreateRootKey()
+			if err != nil {
+				t.Fatal(err)
+			}
+			args, _ := json.Marshal(protocol.RegisterArgs{RootKey: key, Mode: model.TokenModeReserved, Name: "alice", GPUs: test.gpus, TTL: "1h"})
+			_, err = server.dispatch(context.Background(), peer{}, protocol.Request{ID: "1", Method: "register", Args: args})
+			got := ""
+			if err != nil {
+				got = err.Error()
+			}
+			if got != test.wantErr {
+				t.Fatalf("error = %q, want %q", got, test.wantErr)
+			}
+			status, err := server.Store.Status(time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := len(test.gpus)
+			if test.wantErr != "" {
+				want = 0
+			}
+			if len(status.Reservations) != want {
+				t.Fatalf("reservations = %+v, want %d", status.Reservations, want)
+			}
+		})
 	}
 }
 

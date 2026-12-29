@@ -352,10 +352,6 @@
   white-space: nowrap;
 }
 
-.booking-block.extended .booking-duration {
-  font-size: 15px;
-}
-
 .booking-gpus {
   overflow: hidden;
   font-size: 10px;
@@ -378,6 +374,9 @@
 
 .booking-block .booking-time {
   flex: 0 0 auto;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--booking-text, #b91c1c);
   font-size: 11px;
   line-height: 1.15;
@@ -394,6 +393,7 @@
 }
 
 .booking-block .booking-holder {
+  flex: 0 1 auto;
   min-width: 0;
   max-width: 46%;
   overflow: hidden;
@@ -409,6 +409,20 @@
 
 .booking-block.compact .booking-holder {
   display: none;
+}
+
+.booking-block.detailed .booking-footer,
+.booking-block.extended .booking-footer {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+}
+
+.booking-block.detailed .booking-holder,
+.booking-block.extended .booking-holder {
+  max-width: 100%;
+  font-size: 10px;
+  text-align: left;
 }
 
 :root.dark .booking-block {
@@ -601,14 +615,12 @@
 .rules-table-header,
 .rules-toolbar,
 .history-filter-group,
-.modal-owner,
-.add-rule-fields input[readonly] {
+.modal-owner {
   background: var(--color-muted);
 }
 
 .history-table-row:hover,
-.rules-table-row:hover,
-.key-button:hover {
+.rules-table-row:hover {
   background: color-mix(in srgb, var(--color-muted) 60%, transparent);
 }
 
@@ -632,28 +644,24 @@
   background: var(--color-primary);
 }
 
-.history-status,
-.reserved-key-status.completed {
+.history-status {
   color: var(--color-status-neutral-fg);
   background: var(--color-status-neutral-bg);
 }
 
 .status-chip.available,
-.reserved-key-status.active,
 .history-status.active {
   color: var(--color-status-success-fg);
   background: var(--color-status-success-bg);
 }
 
 .status-chip.reserved,
-.reserved-key-status.unknown,
 .history-status.revoked {
   color: var(--color-status-danger-fg);
   background: var(--color-status-danger-bg);
 }
 
 .status-chip.claimed,
-.reserved-key-status.scheduled,
 .history-status.scheduled {
   color: var(--color-status-warning-fg);
   background: var(--color-status-warning-bg);
@@ -668,7 +676,6 @@
 
 .small-button,
 .plain-button,
-.key-button,
 .select-all-button {
   border-color: var(--color-input);
   background: var(--color-card);
@@ -706,7 +713,8 @@ textarea:focus {
   box-shadow: 0 0 0 2px var(--color-accent-subtle);
 }
 
-.node-search-input {
+.node-search-input,
+.node-select {
   padding-left: 2rem;
 }
 
