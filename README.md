@@ -527,6 +527,7 @@ In the web `Key` tab:
 
 - `Show key` reveals your fixed key; administrators can reveal a user's key.
 - `Regenerate` replaces the fixed key and invalidates its previous version.
+  It also removes the key's authorization rules and stops the jobs that use them.
 - Node badges show whether the current key snapshot has synchronized.
 
 Revoking a reservation ends only that reservation. It does not change the

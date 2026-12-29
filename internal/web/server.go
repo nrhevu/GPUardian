@@ -665,6 +665,10 @@ func (s *Server) handleServerAction(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		if args.StartsAt != nil && args.ExpiresAt != nil && !args.ExpiresAt.After(*args.StartsAt) {
+			writeJSONError(w, http.StatusBadRequest, "reservation end must be after start")
+			return
+		}
 		args.Name = session.User
 		if _, managedClient := s.Client.(ManagedKeyNodeAPI); managedClient {
 			key, keyErr := s.Users.FixedKeyForUser(session.User)

@@ -532,3 +532,30 @@ func TestReserveForwardsEvictHolders(t *testing.T) {
 		t.Fatalf("status = %d, body = %s", response.Code, response.Body)
 	}
 }
+
+func TestReserveRefusesWindowThatDoesNotEndAfterItStarts(t *testing.T) {
+	server, client, serverID := newAuthzServer(t)
+	cookie := testSessionCookie(t, server, "alice", RoleUser)
+	for _, test := range []struct {
+		name, expiresAt string
+		want            int
+	}{
+		{name: "before start", expiresAt: "2099-01-01T09:00:00Z", want: http.StatusBadRequest},
+		{name: "at start", expiresAt: "2099-01-01T10:00:00Z", want: http.StatusBadRequest},
+		{name: "after start", expiresAt: "2099-01-01T11:00:00Z", want: http.StatusCreated},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client.lastReservation = protocol.RegisterArgs{}
+			body := `{"gpus":[0],"starts_at":"2099-01-01T10:00:00Z","expires_at":"` + test.expiresAt + `"}`
+			response := requestJSON(server.routes(), http.MethodPost, "/api/servers/"+serverID+"/reservations", body, cookie)
+			if response.Code != test.want {
+				t.Fatalf("status = %d, want %d, body = %s", response.Code, test.want, response.Body)
+			}
+			if refused := test.want == http.StatusBadRequest; refused {
+				if !strings.Contains(response.Body.String(), "reservation end must be after start") || len(client.lastReservation.GPUs) != 0 {
+					t.Fatalf("body = %s, forwarded = %+v", response.Body, client.lastReservation)
+				}
+			}
+		})
+	}
+}
