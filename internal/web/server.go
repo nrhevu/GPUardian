@@ -788,6 +788,12 @@ func (s *Server) handleServerAction(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusForbidden, "wildcard authorization requires admin access")
 			return
 		}
+		// The node sees every gateway request as root, so its own check on
+		// root rules does not cover web users.
+		if session.Role != RoleAdmin && args.Mode == model.ModeUser && strings.EqualFold(strings.TrimSpace(args.User), "root") {
+			writeJSONError(w, http.StatusForbidden, "only an admin can add a rule for the root user")
+			return
+		}
 		allowed, err := s.canUseKey(r.Context(), record, session, args.ID)
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())

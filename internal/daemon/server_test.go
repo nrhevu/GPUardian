@@ -1578,6 +1578,40 @@ func TestUserAllowWildcardDoesNotLookupUser(t *testing.T) {
 	}
 }
 
+func TestUserAllowRootRequiresRootPeer(t *testing.T) {
+	server := testServer(t)
+	key, err := server.Store.ReadOrCreateRootKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret, _, err := server.Store.RegisterSoftToken(key, "alice", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	allow := func(p peer, username string) error {
+		args, _ := json.Marshal(protocol.UserAllowArgs{User: username})
+		_, err := server.dispatch(context.Background(), p, protocol.Request{ID: "1", Method: "allow_user", Token: secret, Args: args})
+		return err
+	}
+	regular := peer{UID: 1000, GID: 1000}
+	if err := allow(regular, "root"); err == nil || !strings.Contains(err.Error(), "requires root/admin access") {
+		t.Fatalf("regular user added a root rule: %v", err)
+	}
+	if err := allow(regular, "nobody"); err != nil {
+		t.Fatalf("regular user could not add a rule for another account: %v", err)
+	}
+	if err := allow(peer{}, "root"); err != nil {
+		t.Fatalf("root could not add a root rule: %v", err)
+	}
+	status, err := server.Store.Status(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(status.Authorizations) != 2 {
+		t.Fatalf("authorizations = %+v, want the nobody and root rules", status.Authorizations)
+	}
+}
+
 func TestCommandEnvDoesNotInjectGPUVisibility(t *testing.T) {
 	env := commandEnv([]string{"PATH=/bin", "KEY=gk_secret", "ROOT_KEY=rk_secret", "GPUARDIAN_WEB_PASSWORD=secret"})
 	for _, item := range env {

@@ -291,6 +291,30 @@ func TestGatewayFiltersAndAuthorizesOwnedKeys(t *testing.T) {
 	}
 }
 
+func TestRootUserRuleRequiresAdmin(t *testing.T) {
+	for _, test := range []struct {
+		name, user, role, body string
+		want                   int
+	}{
+		{name: "user adds root", user: "alice", role: RoleUser, body: `{"id":"tok_alice","mode":"user","user":"root"}`, want: http.StatusForbidden},
+		{name: "user adds padded root", user: "alice", role: RoleUser, body: `{"id":"tok_alice","mode":" user ","user":" root "}`, want: http.StatusForbidden},
+		{name: "user adds another account", user: "alice", role: RoleUser, body: `{"id":"tok_alice","mode":"user","user":"alice"}`, want: http.StatusCreated},
+		{name: "user adds rootful podman container", user: "alice", role: RoleUser, body: `{"id":"tok_alice","mode":"podman","container":"trainer","owner":"root"}`, want: http.StatusCreated},
+		{name: "admin adds root", user: "admin", role: RoleAdmin, body: `{"id":"tok_alice","mode":"user","user":"root"}`, want: http.StatusCreated},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server, client, serverID := newAuthzServer(t)
+			response := requestJSON(server.routes(), http.MethodPost, "/api/servers/"+serverID+"/allow", test.body, testSessionCookie(t, server, test.user, test.role))
+			if response.Code != test.want {
+				t.Fatalf("status = %d, want %d, body=%s", response.Code, test.want, response.Body.String())
+			}
+			if sent := len(client.allowed) == 1; sent != (test.want == http.StatusCreated) {
+				t.Fatalf("rules sent to the node = %+v", client.allowed)
+			}
+		})
+	}
+}
+
 func TestFixedKeyAPIRestrictsRevealAndRegenerate(t *testing.T) {
 	server, _, _ := newAuthzServer(t)
 	if err := server.Users.InitializeFixedKeys(bytes.Repeat([]byte{0x33}, 32)); err != nil {

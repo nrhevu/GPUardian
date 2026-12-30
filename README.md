@@ -473,7 +473,9 @@ Docker and rootful Podman rules may use an exact future container name or a
 wildcard such as `trainer*`; both are stored immediately even when no matching
 container is running. Use the narrowest scope possible. Wildcard Kubernetes namespaces and
 usernames remain admin-only because they can authorize more workloads than
-intended.
+intended. So do rules for the Linux user `root`: most containers run as root, so
+such a rule also covers other people's containers. On a node, admin means
+running the CLI as root.
 
 ### Authorize Podman containers
 

@@ -982,6 +982,11 @@ func (s *Server) createUserAuthorization(tokenSecret string, token model.Token, 
 			return model.AllowResult{}, err
 		}
 	}
+	// Most containers run as root, so a root rule also covers other people's
+	// containers, including those of a lease.
+	if uid == 0 && p.UID != 0 {
+		return model.AllowResult{}, errors.New("authorizing the root user requires root/admin access")
+	}
 	now := time.Now()
 	authorization := model.Authorization{
 		ID:           store.NewAuthorizationID(),
