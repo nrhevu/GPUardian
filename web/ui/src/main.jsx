@@ -41,6 +41,9 @@ const fleetPollIntervalWithEvents = 10_000;
 const nodeLayoutRefreshInterval = 60_000;
 const emptyList = [];
 const themeStorageKey = "gpuardian-theme";
+// Set while signed in; boot.js requests startup data early only when it is.
+const signedInStorageKey = "gpuardian-signed-in";
+const startupResponseMaxAge = 15_000;
 const nodeGroupCollapseStorageKey = "gpuardian-collapsed-node-groups";
 const historyStartupCacheRootPrefix = "gpuardian-history-startup-";
 // v3 keeps saved_at/size metadata in a small index entry so pruning never has
@@ -395,6 +398,7 @@ function App() {
   const [historySort, setHistorySort] = useState(historyDefaultSort);
   const settingsRef = useRef(null);
   const historyRequestRef = useRef(0);
+  const historyDetailRequestRef = useRef(0);
   const historyQueryRef = useRef({ filters: historyFilters, search: historySearch });
   const dashboardRef = useRef(null);
   const refreshControlRef = useRef(null);
@@ -485,6 +489,18 @@ function App() {
   useEffect(() => {
     checkSession();
   }, []);
+
+  useEffect(() => {
+    if (auth.checking) return;
+    // Startup responses belong to the session the page loaded with.
+    if (!auth.authenticated) window.gpuardianStartup = undefined;
+    try {
+      if (auth.authenticated) window.localStorage.setItem(signedInStorageKey, "1");
+      else window.localStorage.removeItem(signedInStorageKey);
+    } catch {
+      // Startup only loses its early requests when storage is blocked.
+    }
+  }, [auth.checking, auth.authenticated]);
 
   // requestRefresh routes user-triggered refreshes through the poll loop below;
   // the returned promise settles once a refresh covering the request finishes.
@@ -909,18 +925,31 @@ function App() {
     }
   }
 
-  const openHistorySession = useCallback(async (id) => {
+  // openHistorySession shows the list row's data at once and fills in the
+  // timeline, rules and jobs when they arrive. historyJobs is null until then.
+  const openHistorySession = useCallback(async (row) => {
+    const requestID = ++historyDetailRequestRef.current;
+    setHistoryTarget(row);
+    setHistoryJobs(null);
     try {
       const [session, response] = await Promise.all([
-        api(`/api/history/sessions/${id}?timeline_limit=${historyTimelineLimit}`),
-        api(`/api/history/sessions/${id}/jobs`),
+        api(`/api/history/sessions/${row.id}?timeline_limit=${historyTimelineLimit}`),
+        api(`/api/history/sessions/${row.id}/jobs`),
       ]);
+      if (requestID !== historyDetailRequestRef.current) return;
       setHistoryTarget(session);
       setHistoryJobs(response.jobs || []);
     } catch (err) {
+      if (requestID !== historyDetailRequestRef.current) return;
+      closeHistorySession();
       setError(err.message);
     }
   }, []);
+
+  function closeHistorySession() {
+    historyDetailRequestRef.current += 1;
+    setHistoryTarget(null);
+  }
 
   async function saveHistoryResult(values) {
     if (!historyTarget) {
@@ -967,7 +996,10 @@ function App() {
         if (currentId && serverList.some((server) => server.id === currentId)) {
           return currentId;
         }
-        return serverList[0]?.id || nextFleet[0]?.server?.id || "";
+        const live = serverList.filter((server) => !server.archived);
+        const candidates = live.length > 0 ? live : serverList;
+        // The first live node in sidebar order; archived nodes have no GPUs to show.
+        return orderedServersFromLayout(normalizeClientNodeLayout(layout, candidates), candidates)[0]?.id || "";
       });
       return true;
     } catch (err) {
@@ -1995,10 +2027,7 @@ function App() {
           session={historyTarget}
           jobs={historyJobs}
           currentUser={auth.user}
-          onClose={() => {
-            setHistoryTarget(null);
-            setHistoryJobs([]);
-          }}
+          onClose={closeHistorySession}
           onSave={saveHistoryResult}
         />
       )}
@@ -2329,7 +2358,7 @@ const HistoryRow = memo(function HistoryRow({ session, onOpen }) {
   const weighted = (session.gpu_summaries || []).reduce((sum, gpu) => sum + (gpu.average_utilization_percent || 0) * (gpu.observed_ms || 0), 0);
   const utilization = observed > 0 ? weighted / observed : null;
   return (
-    <button className="history-table-row" onClick={() => onOpen(session.id)}>
+    <button className="history-table-row" onClick={() => onOpen(session)}>
       <span><strong title={session.purpose}>{session.purpose || "Reservation"}</strong></span>
       <span><em className={`history-type ${session.kind === "claimed_run" ? "claimed" : "reservation"}`}>{historyKindLabel(session)}</em></span>
       <span className="history-owner" title={session.owner}>{session.owner}</span>
@@ -2498,7 +2527,7 @@ function HistorySessionModal({ session, jobs, currentUser, onClose, onSave }) {
         )}
         <section className="history-jobs">
           <div><h3>Jobs</h3><p className="muted">Commands are visible to all users.</p></div>
-          {jobs.map((job) => (
+          {jobs?.map((job) => (
             <article className="history-job" key={job.id}>
               <div>
                 <HistoryJobRule
@@ -2511,10 +2540,11 @@ function HistorySessionModal({ session, jobs, currentUser, onClose, onSave }) {
               <small>{job.started_at ? compactDateTime(job.started_at) : "unknown start"} – {job.finished_at ? compactDateTime(job.finished_at) : "running"}{job.exit_code != null ? ` · exit ${job.exit_code}` : ""}{job.reason ? ` · ${job.reason}` : ""}</small>
             </article>
           ))}
-          {jobs.length === 0 && <div className="empty">No jobs were seen.</div>}
+          {!jobs && <div className="empty">Loading…</div>}
+          {jobs?.length === 0 && <div className="empty">No jobs were seen.</div>}
         </section>
         {canEdit
-          ? <HistoryResultForm result={session.result || { version: 0 }} onSave={onSave} />
+          ? jobs && <HistoryResultForm result={session.result || { version: 0 }} onSave={onSave} />
           : <HistoryResult result={session.result} />}
       </div>
     </Modal>
@@ -4215,8 +4245,18 @@ function Modal({ title, children, onClose, hideClose = false, className = "" }) 
   );
 }
 
+// takeStartupResponse hands over the response boot.js requested for path, once
+// and only while it is fresh.
+function takeStartupResponse(path) {
+  const startup = window.gpuardianStartup;
+  const response = startup?.responses.get(path);
+  startup?.responses.delete(path);
+  return response && Date.now() - startup.at < startupResponseMaxAge ? response.catch(() => null) : null;
+}
+
 async function api(path, options = {}) {
-  const response = await fetch(path, {
+  const startup = options.method ? null : await takeStartupResponse(path);
+  const response = startup || await fetch(path, {
     credentials: "same-origin",
     headers: { "Content-Type": "application/json", ...(options.headers || {}) },
     ...options,

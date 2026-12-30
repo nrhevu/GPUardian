@@ -366,6 +366,10 @@ func TestHotQueriesUseIndexes(t *testing.T) {
 		searchRule("job.command", "contains", "x"), searchRuleWithoutValue("job.gpu", "is_empty"), searchRule("job.exit_code", "not_equals", 1))
 	ownerRule, ownerArgs := compile(searchRule("owner", "in", []string{"a", "b"}))
 	purposeRule, purposeArgs := compile(searchRule("purpose", "equals", "x"))
+	textRule, textArgs, err := compileSearchExpression(SearchExpression{ServerID: "server", Query: "run"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	jobCountRule, jobCountArgs := compile(searchRule("job_count", "gt", 1))
 	jobCountSort, err := compileSearchSort(SearchSort{Field: "job_count"})
 	if err != nil {
@@ -400,6 +404,10 @@ func TestHotQueriesUseIndexes(t *testing.T) {
 		{name: "search summary job rules", query: searchSummarySQL(jobRules, false), args: withArgs(factsArgs, jobArgs), want: []string{"jobs_session_idx", "job_sessions_session_idx", "sqlite_autoindex_job_gpus_1"}},
 		{name: "search summary owner", query: searchSummarySQL(ownerRule, false), args: withArgs(factsArgs, ownerArgs), want: []string{"sessions_owner_idx"}},
 		{name: "search page purpose", query: searchAdvancedPageSQL(sessionFactsCTE(false), purposeRule, purposeSort), args: withArgs(factsArgs, purposeArgs, []any{10}), want: []string{"sessions_purpose_idx"}},
+		// LIST SUBQUERY means the text match runs once; a correlated one repeats
+		// it for every session.
+		{name: "search page text", query: searchAdvancedPageSQL(sessionFactsCTE(false), textRule, purposeSort), args: withArgs(factsArgs, textArgs, []any{10}), want: []string{"LIST SUBQUERY"}},
+		{name: "search summary text", query: searchSummarySQL(textRule, false), args: withArgs(factsArgs, textArgs), want: []string{"LIST SUBQUERY"}},
 		{name: "search page job count", query: searchAdvancedPageSQL(sessionFactsCTE(true), jobCountRule, jobCountSort), args: withArgs(factsArgs, jobCountArgs, []any{10}), want: []string{"jobs_session_idx", "job_sessions_session_idx"}},
 		{name: "timeline gpus", query: timelineGPUsSQL, args: []any{"s", "s"}, want: []string{"COVERING INDEX sqlite_autoindex_gpu_minute_rollups_1 (session_id=? AND gpu>?)"}},
 		{name: "timeline minutes", query: timelineMinutesSQL, args: []any{"s", 0, 10}, want: []string{"COVERING INDEX sqlite_autoindex_gpu_minute_rollups_1 (session_id=? AND gpu=?)"}},
