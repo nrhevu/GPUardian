@@ -197,12 +197,15 @@ function clearHistoryStartupCache(user) {
   pruneHistoryStartupCache();
 }
 
+// Active sessions first, then newest start.
+const historyDefaultSort = { field: "active_first", direction: "desc" };
+
 function isHistoryStartupQuery(filters, query, sort) {
   return (
     (filters?.groups || []).length === 0 &&
     !query.trim() &&
-    sort?.field === "starts_at" &&
-    sort?.direction === "desc"
+    sort?.field === historyDefaultSort.field &&
+    sort?.direction === historyDefaultSort.direction
   );
 }
 
@@ -389,7 +392,7 @@ function App() {
   const [historyNextCursor, setHistoryNextCursor] = useState("");
   const [historyFilters, setHistoryFilters] = useState({ groups: [] });
   const [historySearch, setHistorySearch] = useState("");
-  const [historySort, setHistorySort] = useState({ field: "starts_at", direction: "desc" });
+  const [historySort, setHistorySort] = useState(historyDefaultSort);
   const settingsRef = useRef(null);
   const historyRequestRef = useRef(0);
   const historyQueryRef = useRef({ filters: historyFilters, search: historySearch });
@@ -810,7 +813,7 @@ function App() {
       setHistoryNextCursor("");
       setHistoryFilters({ groups: [] });
       setHistorySearch("");
-      setHistorySort({ field: "starts_at", direction: "desc" });
+      setHistorySort(historyDefaultSort);
       historyRequestRef.current += 1;
     }
   }
@@ -2197,10 +2200,13 @@ const HistoryDashboard = memo(function HistoryDashboard({ summary, sessions, ser
 
   function changeSort(field) {
     onSort((current) => {
+      if (field === "starts_at") {
+        return current.field === historyDefaultSort.field ? { field, direction: "asc" } : historyDefaultSort;
+      }
       if (current.field === field) {
         return { field, direction: current.direction === "asc" ? "desc" : "asc" };
       }
-      return { field, direction: ["starts_at", "average_utilization_percent", "job_count"].includes(field) ? "desc" : "asc" };
+      return { field, direction: ["average_utilization_percent", "job_count"].includes(field) ? "desc" : "asc" };
     });
   }
 
@@ -2337,7 +2343,7 @@ const HistoryRow = memo(function HistoryRow({ session, onOpen }) {
 });
 
 function HistorySortHeader({ label, field, sort, onSort }) {
-  const active = sort.field === field;
+  const active = sort.field === field || (field === "starts_at" && sort.field === historyDefaultSort.field);
   const direction = active ? sort.direction : "none";
   return (
     <span role="columnheader" aria-sort={direction === "none" ? "none" : direction === "asc" ? "ascending" : "descending"}>

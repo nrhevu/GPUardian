@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -166,6 +167,83 @@ func TestSearchExpressionValidationAndCursor(t *testing.T) {
 	revokedSummary, err := store.Summary(context.Background(), SessionFilter{Status: "revoked"})
 	if err != nil || revokedSummary.Sessions != 0 {
 		t.Fatalf("legacy status summary=%+v err=%v", revokedSummary, err)
+	}
+}
+
+func TestSearchListsActiveSessionsFirst(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "history.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	now := time.Now().UTC()
+	for _, session := range []struct {
+		id           string
+		starts, ends time.Duration
+	}{
+		{id: "scheduled", starts: time.Hour, ends: 2 * time.Hour},
+		{id: "new-completed", starts: -2 * time.Hour, ends: -time.Hour},
+		{id: "new-active", starts: -3 * time.Hour, ends: time.Hour},
+		{id: "old-completed", starts: -40 * time.Hour, ends: -30 * time.Hour},
+		{id: "running-claim", starts: -50 * time.Hour, ends: -49 * time.Hour},
+		{id: "old-active", starts: -60 * time.Hour, ends: time.Hour},
+		{id: "revoked", starts: -70 * time.Hour, ends: time.Hour},
+	} {
+		createSearchSession(t, store, session.id, "node", "server", "alice", "run", now.Add(session.starts), now.Add(session.ends), []int{0})
+	}
+	if _, err := store.DB().Exec("UPDATE reservation_sessions SET kind='claimed_run',finalized_at_ms=NULL WHERE session_id='running-claim'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().Exec("UPDATE reservation_sessions SET revoked_at_ms=? WHERE session_id='revoked'", now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"new-active", "running-claim", "old-active", "scheduled", "new-completed", "old-completed", "revoked"}
+	for _, test := range []struct {
+		name       string
+		expression SearchExpression
+	}{
+		{name: "unfiltered", expression: SearchExpression{ServerID: "server"}},
+		{name: "filtered", expression: SearchExpression{ServerID: "server", Query: "run"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var got []string
+			cursor := SearchCursor{}
+			for range want {
+				page, next, err := store.SearchPage(ctx, test.expression, SearchSort{Field: "active_first", Direction: "desc"}, 2, cursor)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(page) == 0 {
+					break
+				}
+				for _, session := range page {
+					got = append(got, session.ID)
+				}
+				cursor = next
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("order = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func TestSearchSortsByKind(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "history.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	now := time.Now().UTC()
+	createSearchSession(t, store, "reservation", "node", "server", "alice", "a", now.Add(-time.Hour), now, []int{0})
+	createSearchSession(t, store, "claim", "node", "server", "alice", "b", now.Add(-2*time.Hour), now, []int{0})
+	if _, err := store.DB().Exec("UPDATE reservation_sessions SET kind='claimed_run' WHERE session_id='claim'"); err != nil {
+		t.Fatal(err)
+	}
+	page, _, err := store.SearchPage(context.Background(), SearchExpression{}, SearchSort{Field: "kind", Direction: "asc"}, 10, SearchCursor{})
+	if err != nil || len(page) != 2 || page[0].ID != "claim" {
+		t.Fatalf("page = %+v, err = %v", page, err)
 	}
 }
 
