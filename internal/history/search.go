@@ -470,7 +470,9 @@ func compileFreeTextSearch(value string) (string, []any, error) {
 		return `f.purpose LIKE ? ESCAPE '\' COLLATE NOCASE`, []any{escaped + "%"}, nil
 	}
 	phrase := `"` + strings.ReplaceAll(value, `"`, `""`) + `"`
-	return "EXISTS (SELECT 1 FROM session_purpose_fts purpose_index WHERE purpose_index.session_id=f.session_id AND purpose_index.purpose MATCH ?)", []any{phrase}, nil
+	// session_id is unindexed in the FTS table, so run the match once and probe
+	// its result; a correlated EXISTS would repeat the match for every session.
+	return "f.session_id IN (SELECT session_id FROM session_purpose_fts WHERE purpose MATCH ?)", []any{phrase}, nil
 }
 
 func compileSearchRule(rule SearchRule) (string, []any, error) {
